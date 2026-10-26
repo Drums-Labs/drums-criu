@@ -961,6 +961,38 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 }
 
 /*
+ * POSIX locks deferred by prepare_file_locks(): set here, after every VMA fd of this task has been closed (restore_mapping() VMA_CLOSE), because
+ * closing any descriptor of a file releases the process's POSIX locks on it. Non-blocking: a conflict at this point is an error, never a wait.
+ */
+static int restore_posix_locks(struct task_restore_args *args)
+{
+	unsigned int i;
+
+	for (i = 0; i < args->posix_locks_n; i++) {
+		struct restore_posix_lock *pl = args->posix_locks + i;
+		struct flock flk;
+		long ret;
+
+		flk.l_type = pl->type;
+		flk.l_whence = SEEK_SET;
+		flk.l_start = pl->start;
+		flk.l_len = pl->len;
+		flk.l_pid = 0;
+
+		pr_info("(posix)flag: 1, type: %d, pid: %d, fd: %d, start: %lx, len: %lx (set after VMA fd close)\n", pl->type, pl->pid,
+			pl->fd, (unsigned long)pl->start, (unsigned long)pl->len);
+
+		ret = sys_fcntl(pl->fd, F_SETLK, (long)&flk);
+		if (ret < 0) {
+			pr_err("Can't set posix lock on fd %d: %ld\n", pl->fd, ret);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/*
  * This restores aio ring header, content, head and in-kernel position
  * of tail. To set tail, we write to /dev/null and use the fact this
  * operation is synchronous for the device. Also, we unmap temporary
@@ -2463,6 +2495,10 @@ __visible long __export_restore_task(struct task_restore_args *args)
 		if (rc < 0)
 			goto core_restore_end;
 	}
+
+	/* Every VMA fd is closed by now: only now can a POSIX lock outlive the mapping stage. */
+	if (restore_posix_locks(args))
+		goto core_restore_end;
 
 	/*
 	 * Proxify vDSO.

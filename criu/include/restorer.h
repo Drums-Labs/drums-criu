@@ -148,6 +148,15 @@ struct restore_vma_io {
 
 #define RIO_SIZE(niovs) (sizeof(struct restore_vma_io) + (niovs) * sizeof(struct iovec))
 
+/* A POSIX lock that is applied by the restorer once every VMA fd has been closed (see restore_posix_locks() in pie/restorer.c). */
+struct restore_posix_lock {
+	int fd;
+	int type;
+	int pid;
+	u64 start;
+	u64 len;
+};
+
 struct task_restore_args {
 	struct thread_restore_args *t; /* thread group leader */
 
@@ -175,6 +184,9 @@ struct task_restore_args {
 	struct restore_vma_io *vma_ios;
 	unsigned int vma_ios_n;
 	bool vma_ios_use_direct;	/* set from probe_pages_o_direct() in mem.c */
+
+	struct restore_posix_lock *posix_locks;
+	unsigned int posix_locks_n;
 
 	struct restore_posix_timer *posix_timers;
 	unsigned int posix_timers_n;

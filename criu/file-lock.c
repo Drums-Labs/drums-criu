@@ -24,6 +24,8 @@
 #include "file-lock.h"
 #include "pstree.h"
 #include "files-reg.h"
+#include "restorer.h"
+#include "rst-malloc.h"
 
 struct file_lock_rst {
 	FileLockEntry *fle;
@@ -697,13 +699,52 @@ err:
 	return ret;
 }
 
+/*
+ * A POSIX lock belongs to the (process, inode) pair and is released when the process closes ANY descriptor of that inode. CRIU's restorer
+ * opens a file-backed VMA's file through its own fd, maps it and closes that fd (VMA_CLOSE), which would drop a POSIX lock that was set earlier on
+ * another fd of the same file. So POSIX locks are NOT applied here: they are handed to the restorer (task_restore_args::posix_locks), which sets
+ * them after all VMAs are mapped and every VMA fd is closed, before the task resumes. flock/OFD locks and leases belong to the open file
+ * description, are not dropped by that close, and are restored here as before.
+ */
+static bool lock_is_deferred_posix(FileLockEntry *fle)
+{
+	return !(fle->flag & FL_FLOCK) && (fle->flag & FL_POSIX);
+}
+
+static int defer_posix_locks(int pid, struct task_restore_args *ta)
+{
+	struct file_lock_rst *lr;
+
+	ta->posix_locks = (struct restore_posix_lock *)rst_mem_align_cpos(RM_PRIVATE);
+	ta->posix_locks_n = 0;
+
+	list_for_each_entry(lr, &file_lock_list, l) {
+		struct restore_posix_lock *pl;
+
+		if (lr->fle->pid != pid || !lock_is_deferred_posix(lr->fle))
+			continue;
+
+		pl = rst_mem_alloc(sizeof(*pl), RM_PRIVATE);
+		if (!pl)
+			return -1;
+		pl->fd = lr->fle->fd;
+		pl->type = lr->fle->type;
+		pl->pid = lr->fle->pid;
+		pl->start = lr->fle->start;
+		pl->len = lr->fle->len;
+		ta->posix_locks_n++;
+	}
+
+	return 0;
+}
+
 static int restore_file_locks(int pid)
 {
 	int ret = 0;
 	struct file_lock_rst *lr;
 
 	list_for_each_entry(lr, &file_lock_list, l) {
-		if (lr->fle->pid == pid) {
+		if (lr->fle->pid == pid && !lock_is_deferred_posix(lr->fle)) {
 			ret = restore_file_lock(lr->fle);
 			if (ret)
 				break;
@@ -713,10 +754,13 @@ static int restore_file_locks(int pid)
 	return ret;
 }
 
-int prepare_file_locks(int pid)
+int prepare_file_locks(int pid, struct task_restore_args *ta)
 {
 	if (!opts.handle_file_locks)
 		return 0;
+
+	if (defer_posix_locks(pid, ta))
+		return -1;
 
 	return restore_file_locks(pid);
 }
