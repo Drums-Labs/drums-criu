@@ -237,6 +237,21 @@ invalid:
 	return 1;
 }
 
+/*
+ * Cached path for (s_dev, i_ino) without scanning or revalidating; the
+ * caller checks it still resolves to the same inode.  Used by the overlay
+ * index so a path resolved during pre-dump (irmap-cache image) is reused.
+ */
+char *irmap_cache_peek(unsigned int s_dev, unsigned long i_ino)
+{
+	struct irmap *c;
+
+	for (c = cache[irmap_hashfn(s_dev, i_ino)]; c; c = c->next)
+		if (c->dev == s_dev && c->ino == i_ino)
+			return c->path;
+	return NULL;
+}
+
 static bool doing_predump = false;
 
 char *irmap_lookup(unsigned int s_dev, unsigned long i_ino)

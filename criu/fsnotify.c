@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -266,6 +267,273 @@ static char *find_path_on_overlay(struct mount_info *m,
 	return found;
 }
 
+/*
+ * Overlay inode index (capture-overlay-index patch).
+ *
+ * find_path_on_overlay() walks the whole overlay from its mountpoint once
+ * PER WATCH, so a tree with N inotify watches on an overlay root costs N
+ * walks (on the GNOME desktop: 316 walks, 72M fstatat calls, 114 s with the
+ * tasks frozen).  Instead, walk each overlay mount ONCE per dump in exactly
+ * the same order (same readdir order, same depth limit, same path strings)
+ * and record, for every entry on this superblock, the FIRST path the walk
+ * reaches it by.  That first path is what find_path_on_overlay() would have
+ * returned for that inode, so lookups are answered identically.
+ *
+ * Directories on another device are not descended into (they are other
+ * mounts: proc, sysfs, tmpfs, devpts), unless another mount of the same
+ * superblock exists, in which case nothing is pruned.  Without such a
+ * mount no entry of this superblock can be reached below another device,
+ * so pruning cannot change any answer.
+ *
+ * A path from the pre-dump irmap cache (irmap-cache image) is used first
+ * when it still resolves to the same (dev, ino) under this mount namespace
+ * root; then the index; if the index cannot be built (OOM), the original
+ * per-watch walk.  CRIU_OVL_INDEX=0 in the environment restores the
+ * original per-watch walk for A/B runs with the same binary.
+ */
+#define OVL_IDX_BITS 18
+#define OVL_IDX_SIZE (1UL << OVL_IDX_BITS)
+
+struct ovl_ient {
+	unsigned long ino;
+	struct ovl_ient *next;
+	char path[];
+};
+
+struct ovl_index {
+	int mnt_id;
+	unsigned int s_dev;
+	int state; /* 0 not built, 1 built, -1 failed */
+	bool prune;
+	unsigned long n_entries, visited;
+	struct ovl_ient **tab;
+	struct ovl_index *next;
+};
+
+static struct ovl_index *ovl_indexes;
+
+static inline unsigned long ovl_idx_hash(unsigned long ino)
+{
+	return (ino * 0x9E3779B97F4A7C15UL) >> (64 - OVL_IDX_BITS);
+}
+
+static struct ovl_ient *ovl_idx_find(struct ovl_index *ix, unsigned long ino)
+{
+	struct ovl_ient *e;
+
+	for (e = ix->tab[ovl_idx_hash(ino)]; e; e = e->next)
+		if (e->ino == ino)
+			return e;
+	return NULL;
+}
+
+/* first path seen wins, as in the per-watch walk */
+static int ovl_idx_add(struct ovl_index *ix, unsigned long ino, const char *base, const char *name)
+{
+	struct ovl_ient *e;
+	size_t lb, ln;
+	unsigned long h;
+
+	if (ovl_idx_find(ix, ino))
+		return 0;
+
+	lb = strlen(base);
+	ln = name ? strlen(name) : 0;
+	e = xmalloc(sizeof(*e) + lb + (name ? 1 + ln : 0) + 1);
+	if (!e)
+		return -1;
+	memcpy(e->path, base, lb);
+	if (name) {
+		e->path[lb] = '/';
+		memcpy(e->path + lb + 1, name, ln);
+		e->path[lb + 1 + ln] = '\0';
+	} else
+		e->path[lb] = '\0';
+	e->ino = ino;
+	h = ovl_idx_hash(ino);
+	e->next = ix->tab[h];
+	ix->tab[h] = e;
+	ix->n_entries++;
+	return 0;
+}
+
+/* mirrors __walk_overlay_dir(): takes ownership of @dirfd */
+static int __ovl_index_dir(struct ovl_index *ix, int dirfd, const char *base, int depth)
+{
+	DIR *dfd;
+	struct dirent *de;
+	int ret = 0;
+
+	if (depth <= 0) {
+		close(dirfd);
+		return 0;
+	}
+
+	dfd = fdopendir(dirfd);
+	if (!dfd) {
+		pr_perror("Can't fdopendir for overlay index");
+		close(dirfd);
+		return 0;
+	}
+
+	while (1) {
+		struct stat st;
+		unsigned int dev;
+
+		errno = 0;
+		de = readdir(dfd);
+		if (!de)
+			break;
+
+		if (dir_dots(de))
+			continue;
+
+		if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+			pr_debug("overlay index: fstatat(%s/%s) failed: %s\n", base, de->d_name, strerror(errno));
+			continue;
+		}
+
+		ix->visited++;
+		dev = MKKDEV(major(st.st_dev), minor(st.st_dev));
+		if (dev == ix->s_dev && ovl_idx_add(ix, st.st_ino, base, de->d_name)) {
+			ret = -1;
+			break;
+		}
+
+		if (S_ISDIR(st.st_mode)) {
+			int subfd;
+			char *subbase;
+
+			if (ix->prune && dev != ix->s_dev)
+				continue;
+
+			subfd = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+			if (subfd < 0)
+				continue;
+
+			subbase = xsprintf("%s/%s", base, de->d_name);
+			if (!subbase) {
+				close(subfd);
+				ret = -1;
+				break;
+			}
+
+			ret = __ovl_index_dir(ix, subfd, subbase, depth - 1);
+			xfree(subbase);
+			if (ret)
+				break;
+		}
+	}
+
+	if (!de && errno)
+		pr_perror("overlay index: readdir failed on %s", base);
+
+	closedir(dfd);
+	return ret;
+}
+
+static struct ovl_index *ovl_index_get(struct mount_info *m, unsigned int s_dev)
+{
+	struct ovl_index *ix;
+	struct mount_info *o;
+	int root_fd, mount_fd;
+	struct stat st;
+	const char *base;
+
+	for (ix = ovl_indexes; ix; ix = ix->next)
+		if (ix->mnt_id == m->mnt_id && ix->s_dev == s_dev)
+			return ix->state == 1 ? ix : NULL;
+
+	ix = xzalloc(sizeof(*ix));
+	if (!ix)
+		return NULL;
+	ix->mnt_id = m->mnt_id;
+	ix->s_dev = s_dev;
+	ix->state = -1;
+	ix->next = ovl_indexes;
+	ovl_indexes = ix;
+
+	ix->prune = true;
+	for (o = mntinfo; o; o = o->next)
+		if (o != m && o->s_dev == s_dev)
+			ix->prune = false;
+
+	ix->tab = xzalloc(OVL_IDX_SIZE * sizeof(*ix->tab));
+	if (!ix->tab)
+		return NULL;
+
+	root_fd = mntns_get_root_fd(m->nsid);
+	if (root_fd < 0)
+		return NULL;
+	mount_fd = openat(root_fd, m->ns_mountpoint, O_RDONLY | O_DIRECTORY);
+	if (mount_fd < 0) {
+		pr_perror("Can't open overlay mountpoint %s", m->ns_mountpoint);
+		return NULL;
+	}
+	base = m->ns_mountpoint + 1;
+
+	pr_info("overlay index: building for mnt_id %d dev %#x at %s (prune other devices: %s)\n",
+		m->mnt_id, s_dev, base, ix->prune ? "yes" : "no");
+
+	/* the mountpoint itself is checked first, as in find_path_on_overlay() */
+	if (fstat(mount_fd, &st) == 0 && MKKDEV(major(st.st_dev), minor(st.st_dev)) == s_dev &&
+	    ovl_idx_add(ix, st.st_ino, base, NULL)) {
+		close(mount_fd);
+		return NULL;
+	}
+
+	if (__ovl_index_dir(ix, mount_fd, base, OVL_WALK_MAX_DEPTH)) {
+		pr_err("overlay index: build failed for mnt_id %d (falling back to per-watch walks)\n", m->mnt_id);
+		return NULL;
+	}
+
+	ix->state = 1;
+	pr_info("overlay index: built for mnt_id %d: %lu inodes indexed, %lu entries examined\n",
+		m->mnt_id, ix->n_entries, ix->visited);
+	return ix;
+}
+
+static char *ovl_lookup_path(struct mount_info *m, unsigned int s_dev, unsigned long i_ino)
+{
+	const char *env = getenv("CRIU_OVL_INDEX");
+	struct ovl_index *ix;
+	struct ovl_ient *e;
+	char *cached;
+
+	if (env && !strcmp(env, "0"))
+		return find_path_on_overlay(m, s_dev, i_ino);
+
+	cached = irmap_cache_peek(s_dev, i_ino);
+	if (cached) {
+		int root_fd = mntns_get_root_fd(m->nsid);
+		struct stat st;
+		const char *rel = cached[0] == '/' ? cached + 1 : cached;
+
+		while (*rel == '/')
+			rel++;
+		if (*rel == '\0')
+			rel = ".";
+		if (root_fd >= 0 && fstatat(root_fd, rel, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    MKKDEV(major(st.st_dev), minor(st.st_dev)) == s_dev && st.st_ino == i_ino) {
+			pr_debug("overlay index: irmap cache hit ino %lx -> %s\n", i_ino, cached);
+			return xstrdup(cached);
+		}
+		pr_debug("overlay index: irmap cache entry for ino %lx (%s) is stale\n", i_ino, cached);
+	}
+
+	ix = ovl_index_get(m, s_dev);
+	if (!ix)
+		return find_path_on_overlay(m, s_dev, i_ino);
+
+	e = ovl_idx_find(ix, i_ino);
+	if (!e) {
+		pr_debug("overlay index: miss ino %lx\n", i_ino);
+		return NULL;
+	}
+	pr_debug("overlay index: hit ino %lx -> %s\n", i_ino, e->path);
+	return xstrdup(e->path);
+}
+
 static char *alloc_openable(unsigned int s_dev, unsigned long i_ino, FhEntry *f_handle)
 {
 	struct mount_info *m;
@@ -309,8 +577,7 @@ static char *alloc_openable(unsigned int s_dev, unsigned long i_ino, FhEntry *f_
 				pr_debug("\t\tHandle open failed on overlay,"
 					 " trying dir walk for %lx\n",
 					 i_ino);
-				ovl_path = find_path_on_overlay(m, s_dev,
-								i_ino);
+				ovl_path = ovl_lookup_path(m, s_dev, i_ino);
 				if (ovl_path) {
 					if (root_ns_mask & CLONE_NEWNS) {
 						f_handle->has_mnt_id = true;
