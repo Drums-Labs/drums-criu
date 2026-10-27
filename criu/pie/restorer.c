@@ -1894,6 +1894,52 @@ static int validate_direct_vma_io(struct restore_vma_io *rio)
 	return 0;
 }
 
+/*
+ * --pages-mmap: map each run of the raw pages image MAP_PRIVATE|MAP_FIXED over
+ * the in-place VMA it belongs to.  A run may cover adjacent VMAs, so it is
+ * split at VMA boundaries and each piece gets that VMA's protection.
+ */
+static int restore_vma_mmap_one(struct task_restore_args *args, struct restore_vma_io *rio)
+{
+	loff_t off = rio->off;
+	int i;
+
+	for (i = 0; i < rio->nr_iovs; i++) {
+		unsigned long a = (unsigned long)rio->iovs[i].iov_base;
+		unsigned long l = rio->iovs[i].iov_len;
+
+		while (l) {
+			VmaEntry *e = NULL;
+			unsigned long n, r;
+			int j, prot;
+
+			for (j = 0; j < args->vmas_n; j++)
+				if (args->vmas[j].start <= a && a < args->vmas[j].end) {
+					e = &args->vmas[j];
+					break;
+				}
+			if (!e) {
+				pr_err("pages-mmap: %lx is in no VMA\n", a);
+				return -1;
+			}
+			n = min(l, (unsigned long)(e->end - a));
+			prot = e->prot;
+			if (!(e->status & VMA_NO_PROT_WRITE))
+				prot |= PROT_WRITE;
+			r = sys_mmap((void *)a, n, prot, MAP_PRIVATE | MAP_FIXED | (e->flags & MAP_NORESERVE),
+				     args->vma_ios_fd, off);
+			if (r != a) {
+				pr_err("pages-mmap: mmap %lx+%lx at offset %lx failed (%ld)\n", a, n, (long)off, (long)r);
+				return -1;
+			}
+			a += n;
+			off += n;
+			l -= n;
+		}
+	}
+	return 0;
+}
+
 static int restore_vma_preadv_mixed(struct task_restore_args *args)
 {
 	struct restore_vma_io *rio = args->vma_ios;
@@ -1913,6 +1959,11 @@ static int restore_vma_preadv_mixed(struct task_restore_args *args)
 				goto out;
 			}
 
+			if (args->vma_ios_mmap) {
+				if (restore_vma_mmap_one(args, rio))
+					goto out;
+				goto next;
+			}
 			if (restore_vma_preadv_one(args, rio, true))
 				goto out;
 			goto next;

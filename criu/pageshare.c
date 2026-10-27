@@ -466,7 +466,7 @@ static int tmpl_child_setup(int c, char *buf, size_t len, int *fds, int nfds, pi
 	for (off = 0, i = 0; off < len; off += strlen(buf + off) + 1)
 		argv[i++] = buf + off;
 	for (i = 0; i < argc; i++)
-		if (!strncmp(argv[i], "--template-server", 17)) {
+		if (!strncmp(argv[i], "--template-server", 17) || !strcmp(argv[i], "--pages-mmap")) {
 			pr_err("A template request can't carry %s\n", argv[i]);
 			return -1;
 		}

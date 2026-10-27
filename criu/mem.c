@@ -1851,6 +1851,15 @@ static int prepare_vma_ios(struct pstree_item *t, struct task_restore_args *ta)
 		ta->vma_ios_use_direct = (direct == 1);
 	}
 
+	/*
+	 * --pages-mmap: the restorer maps the raw pages image MAP_PRIVATE over
+	 * the in-place VMAs instead of reading it, so restores from one images
+	 * dir share the image's page cache until a page is written.
+	 */
+	ta->vma_ios_mmap = opts.pages_mmap;
+	if (opts.pages_mmap)
+		ta->vma_ios_use_direct = false;
+
 	ret = pagemap_render_iovec(&rsti(t)->vma_io, ta);
 	if (ret) {
 		close_image(pages);

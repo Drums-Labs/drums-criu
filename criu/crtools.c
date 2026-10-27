@@ -312,8 +312,8 @@ restart:
 			pr_warn("Using -t with criu restore is obsoleted\n");
 
 		if (opts.template_server) {
-			if (opts.lazy_pages || opts.exec_cmd) {
-				pr_err("--template-server can not be combined with --lazy-pages or --exec-cmd\n");
+			if (opts.lazy_pages || opts.pages_mmap || opts.exec_cmd) {
+				pr_err("--template-server can not be combined with --lazy-pages, --pages-mmap or --exec-cmd\n");
 				return 1;
 			}
 			/* Returns only in a forked child, with that request's command line */

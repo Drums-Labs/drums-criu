@@ -206,6 +206,7 @@ struct cr_options {
 	int tcp_skip_in_flight;
 	bool lazy_pages;
 	char *template_server;
+	int pages_mmap;
 	char *work_dir;
 	int network_lock_method;
 	int skip_file_rwx_check;
