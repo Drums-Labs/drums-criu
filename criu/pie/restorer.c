@@ -2396,6 +2396,34 @@ __visible long __export_restore_task(struct task_restore_args *args)
 			   args->task_size))
 		goto core_restore_end;
 
+	/*
+	 * A memory template leaves one unmapped page after every VMA (see
+	 * pageshare.c); they are reserved PROT_NONE pages inside the premap
+	 * area, which unmap_old_vmas() keeps.  Drop them now, before anything
+	 * else is mapped, so no stray page stays in the restored address space.
+	 */
+	if (args->premap_gaps) {
+		unsigned long prev = args->premmapped_addr, end = args->premmapped_addr + args->premmapped_len;
+
+		for (i = 0; i < args->vmas_n; i++) {
+			unsigned long s;
+
+			vma_entry = args->vmas + i;
+			if (!vma_entry_is(vma_entry, VMA_PREMMAPED))
+				continue;
+			s = vma_premmaped_start(vma_entry);
+			if (s > prev && sys_munmap((void *)prev, s - prev)) {
+				pr_err("Can't unmap the premap gap %lx-%lx\n", prev, s);
+				goto core_restore_end;
+			}
+			prev = s + vma_entry_len(vma_entry);
+		}
+		if (end > prev && sys_munmap((void *)prev, end - prev)) {
+			pr_err("Can't unmap the premap tail %lx-%lx\n", prev, end);
+			goto core_restore_end;
+		}
+	}
+
 	/* Map vdso that wasn't parked */
 	if (args->can_map_vdso && (map_vdso(args, args->compatible_mode) < 0))
 		goto core_restore_end;

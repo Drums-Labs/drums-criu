@@ -3450,6 +3450,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 
 	task_args->premmapped_addr = (unsigned long)rsti(current)->premmapped_addr;
 	task_args->premmapped_len = rsti(current)->premmapped_len;
+	task_args->premap_gaps = tmpl_child;
 
 	task_args->task_size = kdat.task_size;
 #ifdef ARCH_HAS_LONG_PAGES

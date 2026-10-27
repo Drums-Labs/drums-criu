@@ -220,6 +220,7 @@ struct task_restore_args {
 
 	unsigned long task_size;
 	unsigned long premmapped_addr;
+	bool premap_gaps; /* template restore: unmap the gaps between premapped VMAs */
 	unsigned long premmapped_len;
 	rt_sigaction_t sigchld_act;
 
