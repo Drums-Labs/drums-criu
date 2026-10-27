@@ -268,7 +268,12 @@ restart:
 	if (log_init(opts.output))
 		return 1;
 
-	if (kerndat_init()) {
+	/*
+	 * A template child keeps the server's kernel feature data: probing again
+	 * would reset soft-dirty tracking (clear_refs) on the inherited template
+	 * VMAs, which a normal restore leaves set.
+	 */
+	if (!tmpl_child && kerndat_init()) {
 		pr_err("Could not initialize kernel features detection.\n");
 		return 1;
 	}

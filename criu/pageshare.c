@@ -168,9 +168,15 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 	if (!addr_of)
 		goto err;
 
+	/*
+	 * One unmapped page after every template VMA: adjacent VMAs that the dump
+	 * recorded separately must not merge in the template (they would then
+	 * share an anon_vma and merge again at their final addresses, which a
+	 * normal restore does not do).
+	 */
 	for (i = 0; i < mm->n_vmas; i++)
 		if (tmpl_vma_eligible(mm->vmas[i]))
-			len += mm->vmas[i]->end - mm->vmas[i]->start;
+			len += mm->vmas[i]->end - mm->vmas[i]->start + PAGE_SIZE;
 
 	tmpl_tasks = xrealloc(tmpl_tasks, (tmpl_nr_tasks + 1) * sizeof(*tmpl_tasks));
 	if (!tmpl_tasks)
@@ -218,7 +224,7 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 		t->v[k].addr = at;
 		addr_of[i] = at;
 		k++;
-		at += l;
+		at += l + PAGE_SIZE;
 	}
 	t->nr = k;
 	*nvmas += k;
