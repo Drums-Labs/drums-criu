@@ -1,0 +1,619 @@
+/*
+ * Memory template server: see include/pageshare.h.
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "types.h"
+#include "cr_options.h"
+#include "common/list.h"
+#include "image.h"
+#include "imgset.h"
+#include "kerndat.h"
+#include "log.h"
+#include "pagemap.h"
+#include "protobuf.h"
+#include "servicefd.h"
+#include "util.h"
+#include "vma.h"
+#include "xmalloc.h"
+#include "pstree.h"
+#include "pageshare.h"
+
+#include "images/mm.pb-c.h"
+#include "images/pstree.pb-c.h"
+
+#undef LOG_PREFIX
+#define LOG_PREFIX "pageshare: "
+
+#define TMPL_MAX_REQ (64 * 1024)
+
+bool tmpl_child;
+
+static struct tmpl_task *tmpl_tasks;
+static unsigned int tmpl_nr_tasks;
+static char tmpl_imgdir[PATH_MAX];
+static int tmpl_conn = -1;
+
+struct tmpl_file {
+	char name[NAME_MAX + 1];
+	dev_t dev;
+	ino_t ino;
+	off_t size;
+	struct timespec mtime;
+};
+static struct tmpl_file *tmpl_files;
+static unsigned int tmpl_nr_files;
+
+bool tmpl_vma_eligible(VmaEntry *e)
+{
+	if (!vma_entry_is(e, VMA_AREA_REGULAR) || !vma_entry_is(e, VMA_ANON_PRIVATE))
+		return false;
+	if (e->end > kdat.task_size)
+		return false;
+	if (e->flags & (MAP_HUGETLB | MAP_GROWSDOWN | MAP_SHARED))
+		return false;
+	if (e->status & (VMA_AREA_AIORING | VMA_AREA_SHSTK | VMA_AREA_GUARD | VMA_EXT_PLUGIN | VMA_AREA_SYSVIPC |
+			 VMA_AREA_VDSO | VMA_AREA_VVAR | VMA_AREA_VSYSCALL | VMA_AREA_UPROBES | VMA_AREA_MEMFD |
+			 VMA_UNSUPP))
+		return false;
+	return true;
+}
+
+struct tmpl_task *tmpl_find(unsigned int id)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++)
+		if (tmpl_tasks[i].id == id)
+			return &tmpl_tasks[i];
+	return NULL;
+}
+
+/*
+ * Every template region is MADV_DONTFORK except while forking a task whose
+ * subtree needs it, so each fork copies the page tables of its subtree's
+ * templates only, and each restorer unmaps only those.  A task's own region
+ * is always DOFORK again before its restorer runs (tmpl_after_fork), so no
+ * restored VMA keeps VM_DONTCOPY.  ENOMEM (a region this task never
+ * inherited) is expected and ignored.
+ */
+static bool in_subtree(struct pstree_item *root, unsigned int id)
+{
+	struct pstree_item *c;
+
+	if ((unsigned int)vpid(root) == id)
+		return true;
+	list_for_each_entry(c, &root->children, sibling)
+		if (in_subtree(c, id))
+			return true;
+	return false;
+}
+
+static void tmpl_mark(struct tmpl_task *t, bool fork)
+{
+	if (t->len && madvise((void *)t->base, t->len, fork ? MADV_DOFORK : MADV_DONTFORK) && errno != ENOMEM)
+		pr_perror("madvise %s on the template of %u", fork ? "DOFORK" : "DONTFORK", t->id);
+}
+
+void tmpl_before_fork(struct pstree_item *child)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++)
+		tmpl_mark(&tmpl_tasks[i], in_subtree(child, tmpl_tasks[i].id));
+}
+
+void tmpl_after_fork(struct pstree_item *self)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++)
+		tmpl_mark(&tmpl_tasks[i], self && (unsigned int)vpid(self) == tmpl_tasks[i].id);
+}
+
+static VmaEntry *find_vma(MmEntry *mm, size_t *cur, unsigned long va)
+{
+	while (*cur < mm->n_vmas && va >= mm->vmas[*cur]->end)
+		(*cur)++;
+	if (*cur >= mm->n_vmas || va < mm->vmas[*cur]->start)
+		return NULL;
+	return mm->vmas[*cur];
+}
+
+/* Build one task's template: the eligible VMAs, contiguous and in VMA order, filled from the pages image. */
+static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int *nvmas)
+{
+	struct tmpl_task *t;
+	struct cr_img *img;
+	struct page_read pr;
+	MmEntry *mm = NULL;
+	unsigned long len = 0, at, *addr_of = NULL;
+	size_t i, cur;
+	unsigned int k;
+	void *base;
+	int ret;
+
+	img = open_image(CR_FD_MM, O_RSTR, id);
+	if (!img)
+		return -1;
+	ret = pb_read_one_eof(img, &mm, PB_MM);
+	close_image(img);
+	if (ret < 0)
+		return -1;
+	if (ret == 0) {
+		pr_info("task %u has no mm image (zombie or helper), no template\n", id);
+		return 0;
+	}
+	if (mm->n_vmas == 0) {
+		pr_err("task %u: old image without VMAs in mm.img is not supported\n", id);
+		goto err;
+	}
+
+	addr_of = xzalloc(mm->n_vmas * sizeof(*addr_of));
+	if (!addr_of)
+		goto err;
+
+	for (i = 0; i < mm->n_vmas; i++)
+		if (tmpl_vma_eligible(mm->vmas[i]))
+			len += mm->vmas[i]->end - mm->vmas[i]->start;
+
+	tmpl_tasks = xrealloc(tmpl_tasks, (tmpl_nr_tasks + 1) * sizeof(*tmpl_tasks));
+	if (!tmpl_tasks)
+		goto err;
+	t = &tmpl_tasks[tmpl_nr_tasks];
+	memset(t, 0, sizeof(*t));
+	t->id = id;
+
+	if (len == 0) {
+		tmpl_nr_tasks++;
+		goto out;
+	}
+
+	base = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (base == MAP_FAILED) {
+		pr_perror("task %u: can't reserve %lu bytes", id, len);
+		goto err;
+	}
+	t->base = (unsigned long)base;
+	t->len = len;
+	t->v = xzalloc(mm->n_vmas * sizeof(*t->v));
+	if (!t->v)
+		goto err;
+
+	at = t->base;
+	for (i = 0, k = 0; i < mm->n_vmas; i++) {
+		VmaEntry *e = mm->vmas[i];
+		unsigned long l = e->end - e->start;
+		int prot = e->prot;
+		void *p;
+
+		if (!tmpl_vma_eligible(e))
+			continue;
+		/* The same protection a premapped VMA gets in premap_private_vma() */
+		if (!(e->prot == PROT_NONE && (e->status & VMA_AREA_NOT_ACCOUNTABLE)))
+			prot |= PROT_WRITE;
+		p = mmap((void *)at, l, prot, e->flags | MAP_FIXED, -1, 0);
+		if (p != (void *)at) {
+			pr_perror("task %u: can't map template VMA %#lx-%#lx", id, (unsigned long)e->start,
+				  (unsigned long)e->end);
+			goto err;
+		}
+		t->v[k].start = e->start;
+		t->v[k].end = e->end;
+		t->v[k].addr = at;
+		addr_of[i] = at;
+		k++;
+		at += l;
+	}
+	t->nr = k;
+	*nvmas += k;
+	tmpl_nr_tasks++;
+
+	ret = open_page_read(id, &pr, PR_TASK);
+	if (ret <= 0) {
+		pr_err("task %u: can't open the page read\n", id);
+		goto err;
+	}
+
+	cur = 0;
+	while ((ret = pr.advance(&pr)) > 0) {
+		unsigned long va = (unsigned long)decode_pointer(pr.pe->vaddr);
+		unsigned long nr = pr.pe->nr_pages, j = 0;
+
+		if (pagemap_in_parent(pr.pe)) {
+			pr_err("task %u: incremental images (pages in a parent) are not supported\n", id);
+			ret = -1;
+			break;
+		}
+
+		while (j < nr) {
+			VmaEntry *e = find_vma(mm, &cur, va);
+			unsigned long n;
+
+			if (!e) {
+				pr_err("task %u: page %#lx outside every VMA\n", id, va);
+				ret = -1;
+				break;
+			}
+			n = min(nr - j, (e->end - va) / PAGE_SIZE);
+			if (addr_of[cur]) {
+				void *dst = (void *)(addr_of[cur] + (va - e->start));
+
+				if (pr.read_pages(&pr, va, n, dst, 0) < 0) {
+					ret = -1;
+					break;
+				}
+				*filled += n;
+			} else {
+				pr.skip_pages(&pr, n * PAGE_SIZE);
+			}
+			va += n * PAGE_SIZE;
+			j += n;
+		}
+		if (ret < 0)
+			break;
+	}
+	if (pr.sync(&pr))
+		ret = -1;
+	pr.close(&pr);
+	if (ret < 0)
+		goto err;
+out:
+	xfree(addr_of);
+	mm_entry__free_unpacked(mm, NULL);
+	return 0;
+err:
+	xfree(addr_of);
+	if (mm)
+		mm_entry__free_unpacked(mm, NULL);
+	return -1;
+}
+
+static int tmpl_record_files(struct tmpl_file **out, unsigned int *nr)
+{
+	int dfd = dup(get_service_fd(IMG_FD_OFF));
+	struct dirent *de;
+	DIR *d;
+
+	*out = NULL;
+	*nr = 0;
+	if (dfd < 0)
+		return -1;
+	d = fdopendir(dfd);
+	if (!d) {
+		close(dfd);
+		return -1;
+	}
+	rewinddir(d);
+	while ((de = readdir(d))) {
+		size_t l = strlen(de->d_name);
+		struct stat st;
+		struct tmpl_file *f;
+
+		if (l < 5 || strcmp(de->d_name + l - 4, ".img"))
+			continue;
+		if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode))
+			continue;
+		*out = xrealloc(*out, (*nr + 1) * sizeof(**out));
+		if (!*out) {
+			closedir(d);
+			return -1;
+		}
+		f = &(*out)[(*nr)++];
+		memset(f, 0, sizeof(*f));
+		memcpy(f->name, de->d_name, min_t(size_t, l, NAME_MAX));
+		f->dev = st.st_dev;
+		f->ino = st.st_ino;
+		f->size = st.st_size;
+		f->mtime = st.st_mtim;
+	}
+	closedir(d);
+	return 0;
+}
+
+static int tmpl_build(void)
+{
+	struct timespec t0, t1;
+	struct cr_img *img;
+	unsigned int *ids = NULL, nids = 0, i, nvmas = 0;
+	unsigned long filled = 0, mapped = 0;
+	int ret;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+
+	img = open_image(CR_FD_PSTREE, O_RSTR);
+	if (!img)
+		return -1;
+	while (1) {
+		PstreeEntry *e;
+
+		ret = pb_read_one_eof(img, &e, PB_PSTREE);
+		if (ret <= 0)
+			break;
+		ids = xrealloc(ids, (nids + 1) * sizeof(*ids));
+		if (!ids) {
+			ret = -1;
+			break;
+		}
+		ids[nids++] = e->pid;
+		pstree_entry__free_unpacked(e, NULL);
+	}
+	close_image(img);
+	if (ret < 0)
+		return -1;
+
+	for (i = 0; i < nids; i++)
+		if (tmpl_build_task(ids[i], &filled, &nvmas))
+			return -1;
+	for (i = 0; i < tmpl_nr_tasks; i++)
+		mapped += tmpl_tasks[i].len;
+
+	if (tmpl_record_files(&tmpl_files, &tmpl_nr_files))
+		return -1;
+
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	pr_msg("pageshare: template ready: %u tasks, %u template VMAs, %lu bytes mapped, %lu pages (%lu bytes) filled, %u image files pinned, %.3f s\n",
+	       tmpl_nr_tasks, nvmas, mapped, filled, filled * PAGE_SIZE, tmpl_nr_files,
+	       (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+	xfree(ids);
+	return 0;
+}
+
+static int join_peer_cgroup(pid_t peer)
+{
+	char path[PATH_MAX + 32], line[PATH_MAX], pidbuf[32];
+	FILE *f;
+	int fd, ok = 0;
+
+	snprintf(path, sizeof(path), "/proc/%d/cgroup", peer);
+	f = fopen(path, "r");
+	if (!f) {
+		pr_perror("Can't read %s", path);
+		return -1;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "0::", 3))
+			continue;
+		line[strcspn(line, "\n")] = 0;
+		snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cgroup.procs", line + 3);
+		ok = 1;
+		break;
+	}
+	fclose(f);
+	if (!ok) {
+		pr_err("No cgroup v2 line for the client %d\n", peer);
+		return -1;
+	}
+	fd = open(path, O_WRONLY);
+	if (fd < 0) {
+		pr_perror("Can't open %s", path);
+		return -1;
+	}
+	snprintf(pidbuf, sizeof(pidbuf), "%d", getpid());
+	if (write(fd, pidbuf, strlen(pidbuf)) < 0) {
+		pr_perror("Can't join %s", path);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	pr_info("joined %s\n", path);
+	return 0;
+}
+
+static int join_peer_mntns(pid_t peer)
+{
+	char path[64];
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%d/ns/mnt", peer);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		pr_perror("Can't open %s", path);
+		return -1;
+	}
+	if (setns(fd, CLONE_NEWNS)) {
+		pr_perror("Can't join the client's mount namespace");
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+/* In the forked child: take the client's cgroup, mount namespace and stdio, and turn its request into argv. */
+static int tmpl_child_setup(int c, char *buf, size_t len, int *fds, int nfds, pid_t peer, int *pargc, char ***pargv)
+{
+	char **argv;
+	int argc = 0, i;
+	size_t off;
+
+	tmpl_child = true;
+	tmpl_conn = c;
+	signal(SIGCHLD, SIG_DFL);
+	tmpl_after_fork(NULL); /* criu's own helpers inherit no template */
+
+	if (join_peer_cgroup(peer) || join_peer_mntns(peer))
+		return -1;
+
+	for (i = 0; i < nfds && i < 3; i++) {
+		if (dup2(fds[i], i) < 0) {
+			pr_perror("Can't take the client's fd %d", i);
+			return -1;
+		}
+		close(fds[i]);
+	}
+
+	for (off = 0; off < len; off += strlen(buf + off) + 1)
+		argc++;
+	argv = xzalloc((argc + 1) * sizeof(char *));
+	if (!argv)
+		return -1;
+	for (off = 0, i = 0; off < len; off += strlen(buf + off) + 1)
+		argv[i++] = buf + off;
+	for (i = 0; i < argc; i++)
+		if (!strncmp(argv[i], "--template-server", 17)) {
+			pr_err("A template request can't carry %s\n", argv[i]);
+			return -1;
+		}
+	if (argc < 2 || strcmp(argv[1], "restore")) {
+		pr_err("A template request must be a 'restore' command line\n");
+		return -1;
+	}
+	*pargc = argc;
+	*pargv = argv;
+	return 0;
+}
+
+int tmpl_serve(int *pargc, char ***pargv)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int sk;
+
+	if (!realpath(opts.imgs_dir, tmpl_imgdir)) {
+		pr_perror("Can't resolve the images dir %s", opts.imgs_dir);
+		return -1;
+	}
+	if (tmpl_build())
+		return -1;
+
+	if (strlen(opts.template_server) >= sizeof(addr.sun_path)) {
+		pr_err("Socket path too long\n");
+		return -1;
+	}
+	strcpy(addr.sun_path, opts.template_server);
+	unlink(addr.sun_path);
+	sk = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (sk < 0 || bind(sk, (struct sockaddr *)&addr, sizeof(addr)) || chmod(addr.sun_path, 0600) ||
+	    listen(sk, 64)) {
+		pr_perror("Can't listen on %s", addr.sun_path);
+		return -1;
+	}
+	if (opts.pidfile) {
+		FILE *f = fopen(opts.pidfile, "w");
+
+		if (f) {
+			fprintf(f, "%d", getpid());
+			fclose(f);
+		}
+	}
+	signal(SIGCHLD, SIG_IGN); /* children are reaped by the kernel */
+	pr_msg("pageshare: serving %s on %s (pid %d)\n", tmpl_imgdir, addr.sun_path, getpid());
+
+	while (1) {
+		char *buf = xmalloc(TMPL_MAX_REQ);
+		char cbuf[CMSG_SPACE(3 * sizeof(int))];
+		struct iovec iov = { .iov_base = buf, .iov_len = TMPL_MAX_REQ - 1 };
+		struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf) };
+		struct ucred cr;
+		socklen_t crl = sizeof(cr);
+		struct cmsghdr *ch;
+		int fds[3] = { -1, -1, -1 }, nfds = 0, c, i;
+		ssize_t n;
+		pid_t pid;
+
+		if (!buf)
+			return -1;
+		c = accept4(sk, NULL, NULL, SOCK_CLOEXEC);
+		if (c < 0) {
+			xfree(buf);
+			if (errno == EINTR)
+				continue;
+			pr_perror("accept");
+			return -1;
+		}
+		n = recvmsg(c, &mh, MSG_CMSG_CLOEXEC);
+		if (n <= 0 || getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &crl)) {
+			pr_perror("Bad request");
+			close(c);
+			xfree(buf);
+			continue;
+		}
+		buf[n] = 0;
+		for (ch = CMSG_FIRSTHDR(&mh); ch; ch = CMSG_NXTHDR(&mh, ch))
+			if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS) {
+				nfds = (ch->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+				if (nfds > 3)
+					nfds = 3;
+				memcpy(fds, CMSG_DATA(ch), nfds * sizeof(int));
+			}
+
+		pid = fork();
+		if (pid == 0) {
+			close(sk);
+			if (tmpl_child_setup(c, buf, n, fds, nfds, cr.pid, pargc, pargv)) {
+				tmpl_child_report(-1);
+				exit(1);
+			}
+			return 0;
+		}
+		if (pid < 0)
+			pr_perror("fork");
+		else
+			pr_info("request from pid %d -> child %d\n", cr.pid, pid);
+		for (i = 0; i < nfds; i++)
+			close(fds[i]);
+		close(c);
+		xfree(buf);
+	}
+}
+
+int tmpl_child_check(void)
+{
+	struct tmpl_file *now;
+	unsigned int nr, i;
+
+	/*
+	 * The request may name another directory (a slot's hard-linked copy), but
+	 * every image file in it must be the very inode the template was built
+	 * from, unchanged: a copied or rewritten checkpoint is refused.
+	 */
+	if (tmpl_record_files(&now, &nr))
+		return -1;
+	if (nr != tmpl_nr_files) {
+		pr_err("The images dir has %u image files, the template was built from %u\n", nr, tmpl_nr_files);
+		return -1;
+	}
+	for (i = 0; i < nr; i++) {
+		unsigned int j;
+
+		for (j = 0; j < tmpl_nr_files; j++)
+			if (!strcmp(now[i].name, tmpl_files[j].name))
+				break;
+		if (j == tmpl_nr_files || now[i].dev != tmpl_files[j].dev || now[i].ino != tmpl_files[j].ino ||
+		    now[i].size != tmpl_files[j].size || now[i].mtime.tv_sec != tmpl_files[j].mtime.tv_sec ||
+		    now[i].mtime.tv_nsec != tmpl_files[j].mtime.tv_nsec) {
+			pr_err("Image file %s changed since the template was built\n", now[i].name);
+			return -1;
+		}
+	}
+	xfree(now);
+	pr_info("request %s matches the template %s (%u image files, same inodes)\n", opts.imgs_dir, tmpl_imgdir, nr);
+	return 0;
+}
+
+void tmpl_child_report(int ret)
+{
+	int rc = ret;
+
+	if (tmpl_conn < 0)
+		return;
+	if (send(tmpl_conn, &rc, sizeof(rc), MSG_NOSIGNAL) != sizeof(rc))
+		pr_perror("Can't report the result to the client");
+	close(tmpl_conn);
+	tmpl_conn = -1;
+}

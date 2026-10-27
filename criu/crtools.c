@@ -25,6 +25,7 @@
 #include "common/compiler.h"
 #include "crtools.h"
 #include "cr_options.h"
+#include "pageshare.h"
 #include "external.h"
 #include "files.h"
 #include "sk-inet.h"
@@ -129,6 +130,11 @@ int main(int argc, char *argv[], char *envp[])
 
 	if (argc < 2)
 		goto usage;
+
+restart:
+	usage_error = true;
+	has_exec_cmd = false;
+	state = PARSING_GLOBAL_CONF;
 
 	if (init_opts())
 		return 1;
@@ -305,7 +311,24 @@ int main(int argc, char *argv[], char *envp[])
 		if (opts.tree_id)
 			pr_warn("Using -t with criu restore is obsoleted\n");
 
-		ret = cr_restore_tasks();
+		if (opts.template_server) {
+			if (opts.lazy_pages || opts.exec_cmd) {
+				pr_err("--template-server can not be combined with --lazy-pages or --exec-cmd\n");
+				return 1;
+			}
+			/* Returns only in a forked child, with that request's command line */
+			if (tmpl_serve(&argc, &argv))
+				return 1;
+			optind = 0;
+			goto restart;
+		}
+
+		if (tmpl_child && tmpl_child_check())
+			ret = -1;
+		else
+			ret = cr_restore_tasks();
+		if (tmpl_child)
+			tmpl_child_report(ret);
 		if (ret == 0 && opts.exec_cmd) {
 			close_pid_proc();
 			execvp(opts.exec_cmd[0], opts.exec_cmd);

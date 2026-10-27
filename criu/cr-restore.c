@@ -62,6 +62,7 @@
 #include "mount.h"
 #include "fsnotify.h"
 #include "pstree.h"
+#include "pageshare.h"
 #include "net.h"
 #include "tty.h"
 #include "cpu.h"
@@ -1219,6 +1220,9 @@ static inline int fork_with_pid(struct pstree_item *item)
 		}
 	}
 
+	if (tmpl_child)
+		tmpl_before_fork(item);
+
 	if (kdat.has_clone3_set_tid) {
 		ret = clone3_with_pid_noasan(restore_task_with_children, &ca,
 					     (ca.clone_flags & ~(CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWTIME)),
@@ -1239,6 +1243,13 @@ static inline int fork_with_pid(struct pstree_item *item)
 		close_pid_proc();
 		ret = clone_noasan(restore_task_with_children,
 				   (ca.clone_flags & ~(CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWTIME)) | SIGCHLD, &ca);
+	}
+
+	if (tmpl_child) {
+		int e = errno;
+
+		tmpl_after_fork(current);
+		errno = e;
 	}
 
 	if (ret < 0) {
@@ -1528,6 +1539,10 @@ static int __restore_task_with_children(void *_arg)
 	int ret;
 
 	current = ca->item;
+
+	/* Helpers this task forks before its children inherit no template */
+	if (tmpl_child)
+		tmpl_after_fork(current);
 
 	if (current != root_item) {
 		char buf[12];

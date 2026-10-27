@@ -51,6 +51,7 @@ obj-y			+= net.o
 obj-y			+= pagemap-cache.o
 obj-y			+= page-pipe.o
 obj-y			+= pagemap.o
+obj-y			+= pageshare.o
 obj-y			+= page-xfer.o
 obj-y			+= parasite-syscall.o
 obj-y			+= pie-util.o

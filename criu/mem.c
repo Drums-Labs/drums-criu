@@ -30,6 +30,7 @@
 #include "sk-packet.h"
 #include "files-reg.h"
 #include "pagemap.h"
+#include "pageshare.h"
 #include "pagemap-cache.h"
 #include "fault-injection.h"
 #include "prctl.h"
@@ -913,6 +914,14 @@ void prepare_cow_vmas(void)
 {
 	struct pstree_item *pi;
 
+	/*
+	 * A restore from a memory template shares every eligible page with the
+	 * template already; parent/child COW inheritance would need a second
+	 * premap area per task, which the restorer does not support.
+	 */
+	if (tmpl_child)
+		return;
+
 	for_each_pstree_item(pi) {
 		struct pstree_item *ppi;
 		struct vm_area_list *vmas, *pvmas;
@@ -1514,6 +1523,146 @@ static int maybe_disable_thp(struct pstree_item *t, struct page_read *pr)
 	return 0;
 }
 
+/*
+ * Restore from a memory template (see pageshare.h): the template server's
+ * address space, inherited through fork, already holds this task's private
+ * anonymous VMAs laid out as a premap area.  Point the premapped VMAs at it
+ * and queue only the remaining private VMAs (file-private) for the restorer.
+ */
+static int tmpl_prepare_mappings(struct pstree_item *t)
+{
+	struct vm_area_list *vmas = &rsti(t)->vmas;
+	struct list_head *vma_io = &rsti(t)->vma_io;
+	unsigned long nr_tmpl = 0, nr_enq_pages = 0, va = 0;
+	unsigned int k = 0, nr_inplace = 0;
+	struct tmpl_task *tt;
+	struct vma_area *vma;
+	struct page_read pr;
+	int ret;
+
+	if (vmas->nr == 0) /* Zombie */
+		return 0;
+
+	tt = tmpl_find(vpid(t));
+	if (!tt) {
+		pr_err("The memory template has no entry for task %d\n", vpid(t));
+		return -1;
+	}
+
+	ret = open_page_read(vpid(t), &pr, PR_TASK);
+	if (ret <= 0)
+		return -1;
+	if (!pr.pieok) {
+		pr_err("Task %d: the page read can not feed the restorer; not supported with a template\n", vpid(t));
+		goto err;
+	}
+	pr.advance(&pr);
+
+	list_for_each_entry(vma, &vmas->h, list) {
+		int needs;
+
+		if (vma_area_is(vma, VMA_AREA_GUARD))
+			continue;
+		if (!vma_area_is_private(vma, kdat.task_size))
+			continue;
+
+		if (tmpl_vma_eligible(vma->e)) {
+			if (k >= tt->nr || tt->v[k].start != vma->e->start || tt->v[k].end != vma->e->end) {
+				pr_err("Task %d: VMA %#" PRIx64 "-%#" PRIx64 " does not match the template\n", vpid(t),
+				       vma->e->start, vma->e->end);
+				goto err;
+			}
+			vma->e->status |= VMA_PREMMAPED;
+			vma->premmaped_addr = tt->v[k].addr;
+			k++;
+			continue;
+		}
+
+		if ((vma->e->flags & MAP_HUGETLB) || (vma->e->status & VMA_EXT_PLUGIN))
+			continue;
+		needs = page_read_range_needs_premap(&pr, vma->e->start, vma->e->end);
+		if (needs < 0)
+			goto err;
+		if (needs || vma_force_premap(vma, &vmas->h)) {
+			pr_err("Task %d: VMA %#" PRIx64 "-%#" PRIx64 " needs a premap; not supported with a template\n",
+			       vpid(t), vma->e->start, vma->e->end);
+			goto err;
+		}
+		/* The same PROT_WRITE decision premap_priv_vmas() makes for in-place VMAs */
+		do {
+			if (pr.pe->vaddr + pr.pe->nr_pages * PAGE_SIZE <= vma->e->start)
+				continue;
+			if (pr.pe->vaddr >= vma->e->end)
+				vma->e->status |= VMA_NO_PROT_WRITE;
+			break;
+		} while (pr.advance(&pr));
+		nr_inplace++;
+	}
+	if (k != tt->nr) {
+		pr_err("Task %d: %u VMAs matched, the template has %u\n", vpid(t), k, tt->nr);
+		goto err;
+	}
+
+	rsti(t)->premmapped_addr = (void *)tt->base;
+	rsti(t)->premmapped_len = tt->len;
+
+	pr.reset(&pr);
+	rsti(t)->pages_img_id = pr.pages_img_id;
+	vma = list_first_entry(&vmas->h, struct vma_area, list);
+	while ((ret = pr.advance(&pr)) > 0) {
+		unsigned long nr, i = 0;
+
+		va = (unsigned long)decode_pointer(pr.pe->vaddr);
+		nr = pr.pe->nr_pages;
+		if (pagemap_in_parent(pr.pe)) {
+			pr_err("Incremental images are not supported with a template\n");
+			ret = -1;
+			break;
+		}
+		while (i < nr) {
+			unsigned long len;
+
+			while (va >= vma->e->end) {
+				if (vma->list.next == &vmas->h)
+					goto err_addr;
+				vma = vma_next(vma);
+			}
+			if (va < vma->e->start || !vma_area_is_private(vma, kdat.task_size))
+				goto err_addr;
+			len = min_t(unsigned long, (nr - i) * PAGE_SIZE, vma->e->end - va);
+			if (vma_area_is(vma, VMA_PREMMAPED)) {
+				pr.skip_pages(&pr, len);
+				nr_tmpl += len / PAGE_SIZE;
+			} else {
+				if (vma->e->status & VMA_NO_PROT_WRITE)
+					BUG();
+				if (pagemap_enqueue_iovec(&pr, (void *)va, len, vma_io))
+					goto err;
+				pr.skip_pages(&pr, len);
+				nr_enq_pages += len / PAGE_SIZE;
+			}
+			va += len;
+			i += len / PAGE_SIZE;
+		}
+	}
+	if (pr.sync(&pr))
+		ret = -1;
+	pr.close(&pr);
+	if (ret < 0)
+		return -1;
+
+	pr_info("template: %u VMAs (%lu pages) from the template at %#lx+%#lx, %u in-place VMAs, %lu pages queued\n",
+		k, nr_tmpl, tt->base, tt->len, nr_inplace, nr_enq_pages);
+	return 0;
+
+err_addr:
+	pr_err("Page entry address %lx outside of VMA %lx-%lx\n", va, (long)vma->e->start, (long)vma->e->end);
+err:
+	pr.sync(&pr);
+	pr.close(&pr);
+	return -1;
+}
+
 int prepare_mappings(struct pstree_item *t)
 {
 	int ret = 0;
@@ -1523,6 +1672,9 @@ int prepare_mappings(struct pstree_item *t)
 
 	void *old_premmapped_addr = NULL;
 	unsigned long old_premmapped_len;
+
+	if (tmpl_child)
+		return tmpl_prepare_mappings(t);
 
 	vmas = &rsti(t)->vmas;
 	if (vmas->nr == 0) /* Zombie */
