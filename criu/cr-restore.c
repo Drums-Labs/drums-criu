@@ -16,6 +16,7 @@
 #include <sys/shm.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sched.h>
 #include <linux/elf.h>
 
@@ -1936,6 +1937,30 @@ static int catch_tasks(pid_t *pids, int nr_tasks)
 	return 0;
 }
 
+/*
+ * The restorer skips RLIMIT_FSIZE (see restore_rlims()). Set it now: every
+ * thread is stopped on its final rt_sigreturn and writes nothing more.
+ */
+static int restore_fsize_rlimits(void)
+{
+	struct pstree_item *item;
+
+	for_each_pstree_item(item) {
+		struct rlimit rl;
+
+		if (!task_alive(item) || !rsti(item)->has_fsize_rlim)
+			continue;
+
+		rl.rlim_cur = rsti(item)->fsize_rlim_cur;
+		rl.rlim_max = rsti(item)->fsize_rlim_max;
+		if (prlimit(item->pid->real, RLIMIT_FSIZE, &rl, NULL)) {
+			pr_perror("Can't restore RLIMIT_FSIZE of %d", item->pid->real);
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static void finalize_restore(void)
 {
 	struct pstree_item *item;
@@ -2319,6 +2344,9 @@ skip_ns_bouncing:
 	}
 	xfree(pids);
 	pids = NULL;
+
+	if (restore_fsize_rlimits())
+		goto out_kill_network_unlocked;
 
 	finalize_restore();
 
@@ -2809,6 +2837,13 @@ static rlim_t decode_rlim(rlim_t ival)
 	return ival == -1 ? RLIM_INFINITY : ival;
 }
 
+static void note_fsize_rlimit(u64 cur, u64 max)
+{
+	rsti(current)->has_fsize_rlim = true;
+	rsti(current)->fsize_rlim_cur = cur;
+	rsti(current)->fsize_rlim_max = max;
+}
+
 /*
  * Legacy rlimits restore from CR_FD_RLIMIT
  */
@@ -2849,6 +2884,8 @@ static int prepare_rlimits_from_fd(int pid, struct task_restore_args *ta)
 			pr_err("Can't restore cur > max for %d.%d\n", pid, ta->rlims_n);
 			r->rlim_cur = r->rlim_max;
 		}
+		if (ta->rlims_n == RLIMIT_FSIZE)
+			note_fsize_rlimit(r->rlim_cur, r->rlim_max);
 
 		rlimit_entry__free_unpacked(re, NULL);
 
@@ -2885,6 +2922,8 @@ static int prepare_rlimits(int pid, struct task_restore_args *ta, CoreEntry *cor
 			pr_warn("Can't restore cur > max for %d.%d\n", pid, i);
 			r->rlim_cur = r->rlim_max;
 		}
+		if (i == RLIMIT_FSIZE)
+			note_fsize_rlimit(r->rlim_cur, r->rlim_max);
 	}
 
 	ta->rlims_n = rls->n_rlimits;

@@ -499,6 +499,15 @@ static void restore_rlims(struct task_restore_args *ta)
 	for (r = 0; r < ta->rlims_n; r++) {
 		struct krlimit krlim;
 
+		/*
+		 * Every pr_*() below writes the restore log, a regular file.
+		 * With a small RLIMIT_FSIZE (rtkit-daemon sets 0) each write
+		 * queues a SIGXFSZ, which kills the task once it is released.
+		 * criu sets this limit after the restorer is done.
+		 */
+		if (r == RLIMIT_FSIZE)
+			continue;
+
 		krlim.rlim_cur = ta->rlims[r].rlim_cur;
 		krlim.rlim_max = ta->rlims[r].rlim_max;
 		sys_setrlimit(r, &krlim);
