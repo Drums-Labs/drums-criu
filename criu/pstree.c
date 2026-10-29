@@ -309,6 +309,103 @@ int preorder_pstree_traversal(struct pstree_item *item, int (*f)(struct pstree_i
 	return 0;
 }
 
+/*
+ * Fill the ns_* fields of @e with the ids of @item at every pid namespace
+ * level from the one of the @root task down. The ids are in one buffer that
+ * the caller frees with free_pstree_ns_ids().
+ */
+static int fill_pstree_ns_ids(struct pstree_item *root, struct pstree_item *item, PstreeEntry *e)
+{
+	struct dmp_info *di = dmpi(item);
+	int root_levels = dmpi(root)->nr_ns_levels;
+	int off, nr, i, j;
+	uint32_t *ids;
+
+	e->n_ns_pid = e->n_ns_pgid = e->n_ns_sid = e->n_ns_threads = 0;
+	e->ns_pid = e->ns_pgid = e->ns_sid = NULL;
+	e->ns_threads = NULL;
+
+	if (!root_levels || !di->nr_ns_levels)
+		return 0;
+
+	if (di->nr_ns_levels < root_levels) {
+		pr_err("Task %d has %d pid namespace levels, the root task has %d\n",
+		       item->pid->real, di->nr_ns_levels, root_levels);
+		return -1;
+	}
+
+	off = root_levels - 1;
+	nr = di->nr_ns_levels - off;
+
+	if (di->ns_pid[di->nr_ns_levels - 1] != vpid(item)) {
+		pr_warn("Task %d has pid %d at its last pid namespace level, not %d, not dumping its levels\n",
+			item->pid->real, di->ns_pid[di->nr_ns_levels - 1], vpid(item));
+		return 0;
+	}
+
+	ids = xmalloc((3 + item->nr_threads) * nr * sizeof(*ids));
+	if (!ids)
+		return -1;
+
+	if (di->thread_ns_pid) {
+		e->ns_threads = xmalloc(item->nr_threads * (sizeof(PstreeNsIds *) + sizeof(PstreeNsIds)));
+		if (!e->ns_threads) {
+			xfree(ids);
+			return -1;
+		}
+	}
+
+	e->ns_pid = ids;
+	e->n_ns_pid = nr;
+	for (i = 0; i < nr; i++)
+		e->ns_pid[i] = di->ns_pid[off + i];
+	ids += nr;
+
+	if (di->ns_pgid) {
+		e->ns_pgid = ids;
+		e->n_ns_pgid = nr;
+		for (i = 0; i < nr; i++)
+			e->ns_pgid[i] = di->ns_pgid[off + i];
+	}
+	ids += nr;
+
+	if (di->ns_sid) {
+		e->ns_sid = ids;
+		e->n_ns_sid = nr;
+		for (i = 0; i < nr; i++)
+			e->ns_sid[i] = di->ns_sid[off + i];
+	}
+	ids += nr;
+
+	if (e->ns_threads) {
+		PstreeNsIds *t = (void *)(e->ns_threads + item->nr_threads);
+
+		e->n_ns_threads = item->nr_threads;
+		for (i = 0; i < item->nr_threads; i++) {
+			pid_t *tids = di->thread_ns_pid + i * di->nr_ns_levels;
+
+			pstree_ns_ids__init(&t[i]);
+			t[i].n_id = nr;
+			t[i].id = ids;
+			for (j = 0; j < nr; j++)
+				t[i].id[j] = tids[off + j];
+			ids += nr;
+			e->ns_threads[i] = &t[i];
+		}
+	}
+
+	pr_info("\tPid %d: %d pid namespace level(s) below the one of the root task\n", vpid(item), nr - 1);
+	return 0;
+}
+
+static void free_pstree_ns_ids(PstreeEntry *e)
+{
+	xfree(e->ns_pid);
+	xfree(e->ns_threads);
+	e->ns_pid = NULL;
+	e->ns_threads = NULL;
+}
+
 int dump_pstree(struct pstree_item *root_item)
 {
 	struct pstree_item *item = root_item;
@@ -358,8 +455,15 @@ int dump_pstree(struct pstree_item *root_item)
 		for (i = 0; i < item->nr_threads; i++)
 			e.threads[i] = item->threads[i].ns[0].virt;
 
+		ret = fill_pstree_ns_ids(root_item, item, &e);
+		if (ret) {
+			xfree(e.threads);
+			goto err;
+		}
+
 		ret = pb_write_one(img, &e, PB_PSTREE);
 		xfree(e.threads);
+		free_pstree_ns_ids(&e);
 
 		if (ret)
 			goto err;
