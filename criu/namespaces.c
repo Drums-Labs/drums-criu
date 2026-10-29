@@ -3024,7 +3024,8 @@ out:
  * it sets, and a task in a nested user namespace has no capability over the
  * levels above it. A pid namespace owned by a nested user namespace is
  * created by a helper inside that user namespace with unshare(), the parent
- * of its init enters it with setns() and forks the init with set_tid. Each
+ * of its init enters it with setns() and forks the init with set_tid. A net
+ * namespace owned by a nested user namespace is also created inside it. Each
  * task enters its user namespace at the end of its restore in criu, before
  * the restorer runs. The restorer then creates the threads. It can set the
  * tids only at the inner levels owned by the user namespace of the task, at
@@ -3055,6 +3056,18 @@ static struct ns_id *rst_task_userns(struct pstree_item *item)
 		return NULL;
 
 	return ns;
+}
+
+/* The net namespace of the task is owned by a nested user namespace */
+bool rst_net_ns_in_userns(struct pstree_item *item)
+{
+	struct ns_id *ns;
+
+	if (!userns_tree_images || !item->ids || !item->ids->has_net_ns_id)
+		return false;
+
+	ns = lookup_ns_by_id(item->ids->net_ns_id, &net_ns_desc);
+	return ns && ns->user_ns;
 }
 
 /*
@@ -3222,9 +3235,13 @@ int read_userns_tree(void)
 		for (i = 0; i < ns->user.e->n_owned_ns; i++) {
 			UsernsOwnedNs *o = ns->user.e->owned_ns[i];
 
-			pr_err("Can't restore the %s namespace %u owned by the nested user namespace %u\n", o->type,
-			       o->id, ns->id);
-			return -1;
+			if (strcmp(o->type, "net")) {
+				pr_err("Can't restore the %s namespace %u owned by the nested user namespace %u\n",
+				       o->type, o->id, ns->id);
+				return -1;
+			}
+			if (set_userns_owner(ns, &net_ns_desc, o->id))
+				return -1;
 		}
 
 		pr_info("Nested user namespace %u: parent %u, level %u, owner %u, setgroups %s\n", ns->id,
@@ -3572,6 +3589,11 @@ static int do_create_ns_in_userns(void *_arg)
 		return 1;
 	}
 
+	if (arg->cflag == CLONE_NEWNET) {
+		arg->ns_fd = open_proc(PROC_SELF, "ns/net");
+		return arg->ns_fd < 0;
+	}
+
 	/*
 	 * The new pid namespace has no init, /proc has no link for it yet.
 	 * The pidfd ioctl gives it.
@@ -3666,6 +3688,18 @@ int enter_pid_ns_in_userns(struct ns_id *ns)
 
 	pr_info("Created pid namespace %u in user namespace %u\n", ns->id, ns->user_ns->id);
 	return ret;
+}
+
+/* A net namespace owned by a nested user namespace, returns its fd */
+int create_net_ns_in_userns(struct ns_id *ns)
+{
+	int fd;
+
+	fd = create_ns_in_userns(ns, CLONE_NEWNET);
+	if (fd >= 0)
+		pr_info("Created net namespace %u in user namespace %u\n", ns->id, ns->user_ns->id);
+
+	return fd;
 }
 
 /* @gid of @ns as seen from the user namespace of the root task */

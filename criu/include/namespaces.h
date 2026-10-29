@@ -206,8 +206,10 @@ extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i
 extern int read_userns_tree(void);
 extern bool rst_has_nested_userns(void);
 extern bool rst_init_of_userns_pidns(struct pstree_item *item);
+extern bool rst_net_ns_in_userns(struct pstree_item *item);
 extern int prepare_userns_tree(bool before_root);
 extern int enter_pid_ns_in_userns(struct ns_id *ns);
+extern int create_net_ns_in_userns(struct ns_id *ns);
 extern int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce);
 extern int restore_task_userns(struct pstree_item *item);
 extern int rst_tid_cursors(struct pstree_item *item, int *slots);

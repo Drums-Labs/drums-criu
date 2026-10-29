@@ -1537,7 +1537,8 @@ static int prepare_pstree_kobj_ids(void)
 			pr_info("Will restore in %lx namespaces\n", cflags);
 			root_ns_mask = cflags;
 		} else if (cflags & ~((root_ns_mask & CLONE_SUBNS) | (rst_pidns_level(item) ? CLONE_NEWPID : 0) |
-				      (rst_has_nested_userns() ? CLONE_NEWUSER : 0))) {
+				      (rst_has_nested_userns() ? CLONE_NEWUSER : 0) |
+				      (rst_net_ns_in_userns(item) ? CLONE_NEWNET : 0))) {
 			/*
 			 * Namespaces from CLONE_SUBNS can be nested, but in
 			 * this case nobody can't share external namespaces of

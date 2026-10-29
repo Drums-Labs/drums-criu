@@ -2141,6 +2141,30 @@ static int __restore_links(struct ns_id *nsid, int *nrlinks, int *nrcreated)
 	return 0;
 }
 
+/*
+ * Without a net namespace of its own for the root task, only the net
+ * namespaces owned by a nested user namespace are restored. The root task
+ * stays in the one of criu.
+ */
+static bool rst_net_ns(struct ns_id *ns)
+{
+	return ns->nd == &net_ns_desc && ((root_ns_mask & CLONE_NEWNET) || ns->user_ns);
+}
+
+static bool rst_has_net_ns(void)
+{
+	struct ns_id *ns;
+
+	if (root_ns_mask & CLONE_NEWNET)
+		return true;
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next)
+		if (rst_net_ns(ns))
+			return true;
+
+	return false;
+}
+
 static int restore_links(void)
 {
 	int nrcreated, nrlinks;
@@ -2150,7 +2174,7 @@ static int restore_links(void)
 		nrcreated = 0;
 		nrlinks = 0;
 		for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-			if (nsid->nd != &net_ns_desc)
+			if (!rst_net_ns(nsid))
 				continue;
 
 			if (switch_ns_by_fd(nsid->net.ns_fd, &net_ns_desc, NULL))
@@ -2882,14 +2906,14 @@ int read_net_ns_img(void)
 {
 	struct ns_id *ns;
 
-	if (!(root_ns_mask & CLONE_NEWNET))
+	if (!rst_has_net_ns())
 		return 0;
 
 	for (ns = ns_ids; ns != NULL; ns = ns->next) {
 		struct cr_img *img;
 		int ret;
 
-		if (ns->nd != &net_ns_desc)
+		if (!rst_net_ns(ns))
 			continue;
 
 		img = open_image(CR_FD_NETNS, O_RSTR, ns->id);
@@ -3251,6 +3275,12 @@ static int do_create_net_ns(struct ns_id *ns)
 {
 	int ret;
 
+	/* Owned by a nested user namespace, it is created in there */
+	if (ns->user_ns) {
+		ns->net.ns_fd = create_net_ns_in_userns(ns);
+		return ns->net.ns_fd < 0 ? -1 : 0;
+	}
+
 	if (ns->ext_key)
 		ret = net_set_ext(ns);
 	else
@@ -3279,7 +3309,7 @@ static int __prepare_net_namespaces(void *unused)
 
 	/* Pin one with a file descriptor */
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-		if (nsid->nd != &net_ns_desc)
+		if (!rst_net_ns(nsid))
 			continue;
 
 		if (nsid->type == NS_ROOT) {
@@ -3291,7 +3321,7 @@ static int __prepare_net_namespaces(void *unused)
 	}
 
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-		if (nsid->nd != &net_ns_desc)
+		if (!rst_net_ns(nsid))
 			continue;
 
 		if (switch_ns_by_fd(nsid->net.ns_fd, &net_ns_desc, NULL))
@@ -3311,7 +3341,7 @@ static int __prepare_net_namespaces(void *unused)
 		goto err;
 
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-		if (nsid->nd != &net_ns_desc)
+		if (!rst_net_ns(nsid))
 			continue;
 
 		if (switch_ns_by_fd(nsid->net.ns_fd, &net_ns_desc, NULL))
@@ -3332,7 +3362,7 @@ err:
 
 int prepare_net_namespaces(void)
 {
-	if (!(root_ns_mask & CLONE_NEWNET))
+	if (!rst_has_net_ns())
 		return 0;
 
 	return call_in_child_process(__prepare_net_namespaces, NULL);
@@ -3342,7 +3372,7 @@ static int do_restore_task_net_ns(struct ns_id *nsid, struct pstree_item *curren
 {
 	int fd;
 
-	if (!(root_ns_mask & CLONE_NEWNET))
+	if (!rst_net_ns(nsid))
 		return 0;
 
 	fd = fdstore_get(nsid->net.nsfd_id);
