@@ -1118,6 +1118,9 @@ int parse_pid_status(pid_t pid, struct seize_task_status *ss, void *data)
 	cr->s.shdpnd = 0;
 	cr->s.sigblk = 0;
 	cr->s.seccomp_mode = SECCOMP_MODE_DISABLED;
+	cr->nr_ns_pid = 0;
+	cr->nr_ns_pgid = 0;
+	cr->nr_ns_sid = 0;
 
 	if (bfdopenr(&f))
 		return -1;
@@ -1145,16 +1148,35 @@ int parse_pid_status(pid_t pid, struct seize_task_status *ss, void *data)
 		}
 
 		if (!strncmp(str, "NSpid:", 6)) {
-			/* Get a thread ID in the thread PID namespace. */
-			char *last;
-
-			last = strrchr(str, '\t');
-			if (!last || sscanf(last, "%d", &cr->s.vpid) != 1) {
+			cr->nr_ns_pid = parse_ns_ids(str + 6, cr->ns_pid, MAX_PID_NS_LEVELS);
+			if (cr->nr_ns_pid < 1) {
 				pr_err("Unable to parse: %s\n", str);
 				goto err_parse;
 			}
 
+			/* Get a thread ID in the thread PID namespace. */
+			cr->s.vpid = cr->ns_pid[cr->nr_ns_pid - 1];
+
 			done++;
+			continue;
+		}
+
+		/* Not counted in done, they come with NSpid but are optional */
+		if (!strncmp(str, "NSpgid:", 7)) {
+			cr->nr_ns_pgid = parse_ns_ids(str + 7, cr->ns_pgid, MAX_PID_NS_LEVELS);
+			if (cr->nr_ns_pgid < 0) {
+				pr_err("Unable to parse: %s\n", str);
+				goto err_parse;
+			}
+			continue;
+		}
+
+		if (!strncmp(str, "NSsid:", 6)) {
+			cr->nr_ns_sid = parse_ns_ids(str + 6, cr->ns_sid, MAX_PID_NS_LEVELS);
+			if (cr->nr_ns_sid < 0) {
+				pr_err("Unable to parse: %s\n", str);
+				goto err_parse;
+			}
 			continue;
 		}
 

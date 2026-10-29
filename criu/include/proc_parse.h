@@ -4,6 +4,7 @@
 #include <sys/types.h>
 
 #include "compel/infect.h"
+#include "util.h"
 
 #define PROC_TASK_COMM_LEN     32
 #define PROC_TASK_COMM_LEN_FMT "(%31s"
@@ -72,6 +73,17 @@ struct proc_status_creds {
 	unsigned int gids[4];
 
 	u32 last_filter;
+
+	/*
+	 * The NSpid, NSpgid and NSsid ids, one per pid namespace level,
+	 * outermost first. A count of 0 means the kernel doesn't show them.
+	 */
+	int nr_ns_pid;
+	int nr_ns_pgid;
+	int nr_ns_sid;
+	pid_t ns_pid[MAX_PID_NS_LEVELS];
+	pid_t ns_pgid[MAX_PID_NS_LEVELS];
+	pid_t ns_sid[MAX_PID_NS_LEVELS];
 
 	/*
 	 * Keep them at the end of structure
