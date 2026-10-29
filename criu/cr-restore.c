@@ -1835,6 +1835,9 @@ static int __restore_task_with_children(void *_arg)
 	if (restore_task_mnt_ns(current))
 		goto err;
 
+	if (restore_task_uts_ipc_ns(current))
+		goto err;
+
 	if (prepare_mappings(current))
 		goto err;
 

@@ -156,6 +156,14 @@ struct ns_id {
 		 * the root task, and the fdstore id of the namespace once criu
 		 * has created it.
 		 */
+		/*
+		 * A uts or ipc namespace on restore of a tree with nested ones:
+		 * the fdstore id of the namespace once criu has created it.
+		 */
+		struct {
+			int nsfd_id;
+		} uts_ipc;
+
 		struct {
 			UsernsEntry *e;
 			struct ns_id *parent;
@@ -203,6 +211,9 @@ extern int collect_namespaces(bool for_dump);
 extern int collect_nested_pid_namespaces(void);
 extern int collect_user_ns_tree(void);
 extern bool has_nested_net_ns(void);
+extern bool rst_nested_uts_ipc_ns(void);
+extern int prepare_nested_uts_ipc_ns(void);
+extern int restore_task_uts_ipc_ns(struct pstree_item *item);
 extern int read_nested_pid_ns_img(void);
 extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i);
 extern int read_userns_tree(void);

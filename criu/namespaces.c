@@ -1929,6 +1929,9 @@ int prepare_namespace(struct pstree_item *item, unsigned long clone_flags)
 	if (prepare_net_namespaces())
 		goto out;
 
+	if (prepare_nested_uts_ipc_ns())
+		goto out;
+
 	/*
 	 * This one is special -- there can be several mount
 	 * namespaces and prepare_mnt_ns handles them itself.
@@ -3279,12 +3282,20 @@ int read_userns_tree(void)
 		for (i = 0; i < ns->user.e->n_owned_ns; i++) {
 			UsernsOwnedNs *o = ns->user.e->owned_ns[i];
 
-			if (strcmp(o->type, "net")) {
+			struct ns_desc *nd;
+
+			if (!strcmp(o->type, "net"))
+				nd = &net_ns_desc;
+			else if (!strcmp(o->type, "uts"))
+				nd = &uts_ns_desc;
+			else if (!strcmp(o->type, "ipc"))
+				nd = &ipc_ns_desc;
+			else {
 				pr_err("Can't restore the %s namespace %u owned by the nested user namespace %u\n",
 				       o->type, o->id, ns->id);
 				return -1;
 			}
-			if (set_userns_owner(ns, &net_ns_desc, o->id))
+			if (set_userns_owner(ns, nd, o->id))
 				return -1;
 		}
 
@@ -3610,9 +3621,10 @@ err:
 #endif
 
 struct userns_ns_arg {
-	int userns_fd;
+	int userns_fd; /* -1: the user namespace of the caller */
 	int ns_fd;
 	unsigned long cflag;
+	const char *name;
 };
 
 /*
@@ -3624,7 +3636,7 @@ static int do_create_ns_in_userns(void *_arg)
 	struct userns_ns_arg *arg = _arg;
 	int pidfd;
 
-	if (setns(arg->userns_fd, CLONE_NEWUSER)) {
+	if (arg->userns_fd >= 0 && setns(arg->userns_fd, CLONE_NEWUSER)) {
 		pr_perror("Can't enter a nested user namespace");
 		return 1;
 	}
@@ -3634,8 +3646,8 @@ static int do_create_ns_in_userns(void *_arg)
 		return 1;
 	}
 
-	if (arg->cflag == CLONE_NEWNET) {
-		arg->ns_fd = open_proc(PROC_SELF, "ns/net");
+	if (arg->cflag != CLONE_NEWPID) {
+		arg->ns_fd = open_proc(PROC_SELF, "ns/%s", arg->name);
 		return arg->ns_fd < 0;
 	}
 
@@ -3656,20 +3668,28 @@ static int do_create_ns_in_userns(void *_arg)
 	return arg->ns_fd < 0;
 }
 
-/* Create a namespace owned by the nested user namespace of @ns, returns its fd */
+/*
+ * Create a namespace owned by the nested user namespace of @ns, or by the
+ * user namespace of the caller if it has none, returns its fd
+ */
 static int create_ns_in_userns(struct ns_id *ns, unsigned long cflag)
 {
-	struct userns_ns_arg arg = { .ns_fd = -1, .cflag = cflag };
-	int owner, ret;
+	struct userns_ns_arg arg = { .ns_fd = -1, .cflag = cflag, .name = ns->nd->str };
+	unsigned int owner_id = ns->user_ns ? ns->user_ns->id : 0;
+	int owner, ret, ufd;
 
-	arg.userns_fd = fdstore_get(ns->user_ns->user.nsfd_id);
-	if (arg.userns_fd < 0)
+	if (ns->user_ns)
+		arg.userns_fd = fdstore_get(ns->user_ns->user.nsfd_id);
+	else
+		arg.userns_fd = -1;
+	ufd = ns->user_ns ? arg.userns_fd : open_proc(PROC_SELF, "ns/user");
+	if (ufd < 0)
 		return -1;
 
 	ret = call_in_child_process(do_create_ns_in_userns, &arg);
 	if (ret || arg.ns_fd < 0) {
-		pr_err("Can't create %s namespace %u in user namespace %u\n", ns->nd->str, ns->id, ns->user_ns->id);
-		close(arg.userns_fd);
+		pr_err("Can't create %s namespace %u in user namespace %u\n", ns->nd->str, ns->id, owner_id);
+		close(ufd);
 		close_safe(&arg.ns_fd);
 		return -1;
 	}
@@ -3679,13 +3699,13 @@ static int create_ns_in_userns(struct ns_id *ns, unsigned long cflag)
 		pr_perror("Can't get the owner of %s namespace %u", ns->nd->str, ns->id);
 		ret = -1;
 	} else {
-		ret = same_ns(owner, arg.userns_fd) == 1 ? 0 : -1;
+		ret = same_ns(owner, ufd) == 1 ? 0 : -1;
 		close(owner);
 		if (ret)
 			pr_err("The %s namespace %u is not owned by user namespace %u\n", ns->nd->str, ns->id,
-			       ns->user_ns->id);
+			       owner_id);
 	}
-	close(arg.userns_fd);
+	close(ufd);
 	if (ret) {
 		close(arg.ns_fd);
 		return -1;
@@ -3747,27 +3767,181 @@ int create_net_ns_in_userns(struct ns_id *ns)
 	return fd;
 }
 
-/* @gid of @ns as seen from the user namespace of the root task */
-static int top_userns_gid(struct ns_id *ns, gid_t gid, gid_t *ret)
+/*
+ * The uts and ipc namespaces of tasks other than the ones of the root task,
+ * on restore of --nested-pidns images. criu creates them in their owner,
+ * fills them from their images and pins them in fdstore, with the ones of
+ * the root task. Every task enters its own with setns() before it forks
+ * its children and before it enters its user namespace.
+ */
+static bool rst_nested_uts_ipc(struct ns_id *ns)
+{
+	if (!root_item->ids)
+		return false;
+	if (ns->nd == &uts_ns_desc)
+		return root_item->ids->has_uts_ns_id && ns->id != root_item->ids->uts_ns_id;
+	if (ns->nd == &ipc_ns_desc)
+		return root_item->ids->has_ipc_ns_id && ns->id != root_item->ids->ipc_ns_id;
+	return false;
+}
+
+bool rst_nested_uts_ipc_ns(void)
+{
+	struct ns_id *ns;
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next)
+		if (rst_nested_uts_ipc(ns))
+			return true;
+
+	return false;
+}
+
+/* The uid (or gid) @id of @ns as seen from the user namespace of the root task */
+static int top_userns_id(struct ns_id *ns, unsigned int id, bool uid, unsigned int *ret)
 {
 	for (; ns->user.parent; ns = ns->user.parent) {
 		UsernsEntry *e = ns->user.e;
-		size_t i;
+		UidGidExtent **map = uid ? e->uid_map : e->gid_map;
+		size_t i, n = uid ? e->n_uid_map : e->n_gid_map;
 
-		for (i = 0; i < e->n_gid_map; i++) {
-			UidGidExtent *x = e->gid_map[i];
-
-			if (gid >= x->first && gid - x->first < x->count) {
-				gid = x->lower_first + (gid - x->first);
+		for (i = 0; i < n; i++) {
+			if (id >= map[i]->first && id - map[i]->first < map[i]->count) {
+				id = map[i]->lower_first + (id - map[i]->first);
 				break;
 			}
 		}
-		if (i == e->n_gid_map)
+		if (i == n)
 			return -1;
 	}
 
-	*ret = gid;
+	*ret = id;
 	return 0;
+}
+
+struct fill_ns_arg {
+	struct ns_id *ns;
+	int fd;
+};
+
+/* Run with call_in_child_process(): restore the namespace from its image */
+static int fill_uts_ipc_ns(void *_arg)
+{
+	struct fill_ns_arg *arg = _arg;
+	struct ns_id *ns = arg->ns;
+
+	if (setns(arg->fd, ns->nd->cflag)) {
+		pr_perror("Can't enter %s namespace %u", ns->nd->str, ns->id);
+		return 1;
+	}
+
+	/*
+	 * Only root of the owner of an ipc namespace (by its euid) can write
+	 * most of its sysctls. Keep the capabilities. The uts sysctls want
+	 * the euid 0 of criu.
+	 */
+	if (ns->nd == &ipc_ns_desc && ns->user_ns) {
+		unsigned int uid, gid;
+
+		if (top_userns_id(ns->user_ns, 0, true, &uid) || top_userns_id(ns->user_ns, 0, false, &gid)) {
+			pr_err("Root of user namespace %u is not mapped\n", ns->user_ns->id);
+			return 1;
+		}
+		if (prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP, 0, 0, 0) || setresgid(-1, gid, -1) ||
+		    setresuid(-1, uid, -1)) {
+			pr_perror("Can't take the ids of root of user namespace %u", ns->user_ns->id);
+			return 1;
+		}
+	}
+
+	if (ns->nd == &uts_ns_desc)
+		return prepare_utsns(ns->id) ? 1 : 0;
+
+	return prepare_ipc_ns(ns->id) ? 1 : 0;
+}
+
+/* Called by the root task, after it has restored its own namespaces */
+int prepare_nested_uts_ipc_ns(void)
+{
+	struct ns_id *ns;
+
+	if (!rst_nested_uts_ipc_ns())
+		return 0;
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next) {
+		struct fill_ns_arg arg = { .ns = ns };
+		int fd;
+
+		if (ns->nd != &uts_ns_desc && ns->nd != &ipc_ns_desc)
+			continue;
+
+		if (!rst_nested_uts_ipc(ns)) {
+			/* The one of the root task, for the tasks to go back to it */
+			fd = open_proc(PROC_SELF, "ns/%s", ns->nd->str);
+		} else {
+			fd = create_ns_in_userns(ns, ns->nd->cflag);
+			if (fd >= 0) {
+				arg.fd = fd;
+				if (call_in_child_process(fill_uts_ipc_ns, &arg)) {
+					pr_err("Can't restore %s namespace %u\n", ns->nd->str, ns->id);
+					close(fd);
+					return -1;
+				}
+				pr_info("Created %s namespace %u in user namespace %u\n", ns->nd->str, ns->id,
+					ns->user_ns ? ns->user_ns->id : 0);
+			}
+		}
+		if (fd < 0)
+			return -1;
+
+		ns->uts_ipc.nsfd_id = fdstore_add(fd);
+		close(fd);
+		if (ns->uts_ipc.nsfd_id < 0)
+			return -1;
+	}
+
+	return 0;
+}
+
+static int enter_uts_ipc_ns(struct ns_desc *nd, unsigned int id)
+{
+	struct ns_id *ns;
+	int fd, ret;
+
+	ns = lookup_ns_by_id(id, nd);
+	if (!ns) {
+		pr_err("No %s namespace %u\n", nd->str, id);
+		return -1;
+	}
+
+	fd = fdstore_get(ns->uts_ipc.nsfd_id);
+	if (fd < 0)
+		return -1;
+	ret = setns(fd, nd->cflag);
+	if (ret)
+		pr_perror("Can't enter %s namespace %u", nd->str, id);
+	close(fd);
+
+	return ret;
+}
+
+/* A task enters its uts and ipc namespaces */
+int restore_task_uts_ipc_ns(struct pstree_item *item)
+{
+	if (!item->ids || !rst_nested_uts_ipc_ns())
+		return 0;
+
+	if (item->ids->has_uts_ns_id && enter_uts_ipc_ns(&uts_ns_desc, item->ids->uts_ns_id))
+		return -1;
+	if (item->ids->has_ipc_ns_id && enter_uts_ipc_ns(&ipc_ns_desc, item->ids->ipc_ns_id))
+		return -1;
+
+	return 0;
+}
+
+/* @gid of @ns as seen from the user namespace of the root task */
+static int top_userns_gid(struct ns_id *ns, gid_t gid, gid_t *ret)
+{
+	return top_userns_id(ns, gid, false, ret);
 }
 
 /*

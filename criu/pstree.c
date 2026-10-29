@@ -16,6 +16,8 @@
 #include "util.h"
 #include "kerndat.h"
 #include "net.h"
+#include "uts_ns.h"
+#include "ipc_ns.h"
 
 #include "protobuf.h"
 #include "images/pstree.pb-c.h"
@@ -832,6 +834,15 @@ static int read_pstree_ids(struct pstree_item *pi)
 		if (rst_add_ns_id(pi->ids->user_ns_id, pi, &user_ns_desc))
 			return -1;
 	}
+	/* For nested uts and ipc namespaces, see prepare_nested_uts_ipc_ns() */
+	if (pi->ids->has_uts_ns_id) {
+		if (rst_add_ns_id(pi->ids->uts_ns_id, pi, &uts_ns_desc))
+			return -1;
+	}
+	if (pi->ids->has_ipc_ns_id) {
+		if (rst_add_ns_id(pi->ids->ipc_ns_id, pi, &ipc_ns_desc))
+			return -1;
+	}
 	if (pi->ids->has_pid_for_children_ns_id) {
 		if (rst_add_pid_for_children_ns_id(pi->ids->pid_for_children_ns_id, pi))
 			return -1;
@@ -1510,6 +1521,10 @@ static int prepare_pstree_kobj_ids(void)
 		if (rst_own_pid(item) != INIT_PID)
 			rsti(item)->clone_flags &= ~CLONE_NEWPID;
 
+		/* Nested uts and ipc namespaces are setns()-ed at restore_task_uts_ipc_ns() */
+		if (parent && ns_per_id)
+			rsti(item)->clone_flags &= ~(CLONE_NEWUTS | CLONE_NEWIPC);
+
 		if (parent && rst_has_nested_userns()) {
 			/* The task enters its user namespace at the end of its restore */
 			rsti(item)->clone_flags &= ~CLONE_NEWUSER;
@@ -1538,6 +1553,7 @@ static int prepare_pstree_kobj_ids(void)
 			root_ns_mask = cflags;
 		} else if (cflags & ~((root_ns_mask & CLONE_SUBNS) | (rst_pidns_level(item) ? CLONE_NEWPID : 0) |
 				      (rst_has_nested_userns() ? CLONE_NEWUSER : 0) |
+				      (ns_per_id ? CLONE_NEWUTS | CLONE_NEWIPC : 0) |
 				      (rst_net_ns_in_userns(item) ? CLONE_NEWNET : 0))) {
 			/*
 			 * Namespaces from CLONE_SUBNS can be nested, but in
