@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/fsuid.h>
 #include <stdio.h>
 #include <dirent.h>
 #include <linux/securebits.h>
@@ -3820,6 +3821,113 @@ int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce)
 		return 0;
 
 	return restore_userns_groups(ns, ce);
+}
+
+static bool same_groups(CredsEntry *ce)
+{
+	gid_t groups[NGROUPS_MAX];
+	int n, i;
+
+	n = getgroups(NGROUPS_MAX, groups);
+	if (n != ce->n_groups)
+		return false;
+	for (i = 0; i < n; i++)
+		if (groups[i] != ce->groups[i])
+			return false;
+
+	return true;
+}
+
+/*
+ * A zombie dumped with --nested-pidns gets its credentials back and enters
+ * its user namespace before it exits. The ids are as seen from the user
+ * namespace of the root task, where the zombie is forked: they are set
+ * first, keeping the capabilities, then the zombie enters its user
+ * namespace, which gives it every capability there, then the capability
+ * sets are set.
+ */
+int restore_zombie_creds(TaskCoreEntry *tc)
+{
+	struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+	struct __user_cap_header_struct hdr = {
+		.version = _LINUX_CAPABILITY_VERSION_3,
+	};
+	CredsEntry *ce = tc->zombie_creds;
+	struct ns_id *ns = NULL;
+	int i;
+
+	if (!ce)
+		return 0;
+
+	if (ce->n_cap_inh != CR_CAP_SIZE || ce->n_cap_prm != CR_CAP_SIZE || ce->n_cap_eff != CR_CAP_SIZE ||
+	    ce->n_cap_bnd != CR_CAP_SIZE) {
+		pr_err("Bad capabilities of a zombie in the images\n");
+		return -1;
+	}
+
+	if (tc->has_zombie_user_ns_id) {
+		ns = lookup_ns_by_id(tc->zombie_user_ns_id, &user_ns_desc);
+		if (!ns) {
+			pr_err("No user namespace %u for the zombie\n", tc->zombie_user_ns_id);
+			return -1;
+		}
+	}
+
+	if (!same_groups(ce) && setgroups(ce->n_groups, ce->groups)) {
+		pr_perror("Can't set the groups of the zombie");
+		return -1;
+	}
+
+	/* Keep the capabilities while the uids change */
+	if (prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP, 0, 0, 0)) {
+		pr_perror("Can't set SECBIT_NO_SETUID_FIXUP");
+		return -1;
+	}
+	if (setresgid(ce->gid, ce->egid, ce->sgid) || setfsgid(ce->fsgid) < 0 ||
+	    setresuid(ce->uid, ce->euid, ce->suid) || setfsuid(ce->fsuid) < 0) {
+		pr_perror("Can't set the ids of the zombie");
+		return -1;
+	}
+
+	if (ns && ns->user.parent) {
+		int fd, ret;
+
+		fd = fdstore_get(ns->user.nsfd_id);
+		if (fd < 0)
+			return -1;
+		ret = setns(fd, CLONE_NEWUSER);
+		close(fd);
+		if (ret) {
+			pr_perror("Can't enter user namespace %u", ns->id);
+			return -1;
+		}
+	}
+
+	for (i = 0; i < CR_CAP_SIZE * 32; i++) {
+		if (ce->cap_bnd[i / 32] & (1U << (i % 32)))
+			continue;
+		if (prctl(PR_CAPBSET_DROP, i, 0, 0, 0) && errno != EINVAL) {
+			pr_perror("Can't drop capability %d from the bounding set", i);
+			return -1;
+		}
+	}
+
+	if (prctl(PR_SET_SECUREBITS, ce->secbits, 0, 0, 0)) {
+		pr_perror("Can't set the securebits of the zombie");
+		return -1;
+	}
+
+	for (i = 0; i < CR_CAP_SIZE; i++) {
+		data[i].effective = ce->cap_eff[i];
+		data[i].permitted = ce->cap_prm[i];
+		data[i].inheritable = ce->cap_inh[i];
+	}
+	if (capset(&hdr, data)) {
+		pr_perror("Can't set the capabilities of the zombie");
+		return -1;
+	}
+
+	return 0;
 }
 
 /* Called at the end of the restore of a task in criu, before the restorer */

@@ -10,6 +10,7 @@
 #include "images/netdev.pb-c.h"
 #include "images/userns.pb-c.h"
 #include "images/creds.pb-c.h"
+#include "images/core.pb-c.h"
 
 #ifndef CLONE_NEWNS
 #define CLONE_NEWNS 0x00020000
@@ -213,6 +214,7 @@ extern int enter_pid_ns_in_userns(struct ns_id *ns);
 extern int create_net_ns_in_userns(struct ns_id *ns);
 extern int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce);
 extern int restore_task_userns(struct pstree_item *item);
+extern int restore_zombie_creds(TaskCoreEntry *tc);
 extern int rst_tid_cursors(struct pstree_item *item, int *slots);
 extern int request_pidns_cursor(struct pstree_item *item);
 extern int stop_pidns_cursord(void);

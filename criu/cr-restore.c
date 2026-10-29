@@ -820,6 +820,9 @@ static int restore_one_zombie(CoreEntry *core)
 		zombie_prepare_signals();
 	}
 
+	if (restore_zombie_creds(core->tc))
+		return -1;
+
 	if (exit_code & 0x7f) {
 		int signr;
 
