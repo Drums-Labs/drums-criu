@@ -244,6 +244,13 @@ struct task_restore_args {
 	 */
 	int proc_fd;
 
+	/*
+	 * The pid namespace for children of the task, if it is not its own
+	 * one: -1 to unshare a new one, or the pid (in proc_fd) of the init
+	 * of the one to enter. 0 if there is none.
+	 */
+	pid_t pidns_for_children;
+
 	int seccomp_mode;
 
 	bool compatible_mode;

@@ -1294,6 +1294,13 @@ static inline int fork_with_pid(struct pstree_item *item)
 
 	arch_shstk_unlock(item, ca.core, ret);
 
+	if (item->ids && rsti(item)->nr_ns_levels && rst_own_pid(item) == INIT_PID) {
+		struct ns_id *ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+
+		/* Tasks with it as pid namespace for children can enter it now */
+		futex_set_and_wake(&ns->pid.created, 1);
+	}
+
 err_unlock:
 	if (locked)
 		unlock_last_pid();
@@ -1528,6 +1535,71 @@ static int mount_proc(void)
 }
 
 /*
+ * A task creates the children of its pid namespace for children (see
+ * rst_in_pid_for_children()) in it: before forking one, it unshares the
+ * namespace if the child is its init, or it enters it with setns() once the
+ * init is there. It goes back to its own pid namespace for the other
+ * children, and the restorer gives it the pid namespace for children for
+ * good after its threads are created. No fd is kept open here, as the
+ * children would inherit it.
+ */
+static int switch_pid_for_children(bool *entered, struct pstree_item *child)
+{
+	bool enter = child && rst_in_pid_for_children(child);
+	struct pstree_item *pi;
+	struct ns_id *ns;
+	pid_t target;
+	int fd;
+
+	if (enter == *entered)
+		return 0;
+
+	if (!enter) {
+		/* ns/pid is the pid namespace of the task, not the one for children */
+		target = PROC_SELF;
+		goto join;
+	}
+
+	ns = lookup_ns_by_id(current->ids->pid_for_children_ns_id, &pid_ns_desc);
+	BUG_ON(!ns);
+
+	if (ns->pid.init_pid == vpid(child) && !futex_get(&ns->pid.created)) {
+		pr_info("Unsharing pid namespace %u for its init %d\n", ns->id, vpid(child));
+		if (unshare(CLONE_NEWPID)) {
+			pr_perror("Can't unshare pid namespace %u", ns->id);
+			return -1;
+		}
+		*entered = true;
+		return 0;
+	}
+
+	list_for_each_entry(pi, &current->children, sibling) {
+		if (vpid(pi) == ns->pid.init_pid && !futex_get(&ns->pid.created)) {
+			pr_err("Can't fork %d before the init %d of its pid namespace %u\n", vpid(child),
+			       ns->pid.init_pid, ns->id);
+			return -1;
+		}
+	}
+
+	pr_info("Entering pid namespace %u of init %d\n", ns->id, ns->pid.init_pid);
+	futex_wait_while_eq(&ns->pid.created, 0);
+	target = ns->pid.init_pid;
+join:
+	fd = open_proc(target, "ns/pid");
+	if (fd < 0)
+		return -1;
+	if (setns(fd, CLONE_NEWPID)) {
+		pr_perror("Can't set the pid namespace for children");
+		close(fd);
+		return -1;
+	}
+	close(fd);
+
+	*entered = enter;
+	return 0;
+}
+
+/*
  * Tasks cannot change sid (session id) arbitrary, but can either
  * inherit one from ancestor, or create a new one with id equal to
  * their pid. Thus sid-s restore is tied with children creation.
@@ -1535,8 +1607,9 @@ static int mount_proc(void)
 
 static int create_children_and_session(void)
 {
-	int ret;
+	bool pfc_entered = false;
 	struct pstree_item *child;
+	int ret;
 
 	pr_info("Restoring children in alien sessions:\n");
 	list_for_each_entry(child, &current->children, sibling) {
@@ -1544,6 +1617,9 @@ static int create_children_and_session(void)
 			continue;
 
 		BUG_ON(child->born_sid != -1 && !rsti(current)->nr_ns_levels && getsid(0) != child->born_sid);
+
+		if (switch_pid_for_children(&pfc_entered, child))
+			return -1;
 
 		ret = fork_with_pid(child);
 		if (ret < 0)
@@ -1558,12 +1634,15 @@ static int create_children_and_session(void)
 		if (restore_before_setsid(child))
 			continue;
 
+		if (switch_pid_for_children(&pfc_entered, child))
+			return -1;
+
 		ret = fork_with_pid(child);
 		if (ret < 0)
 			return ret;
 	}
 
-	return 0;
+	return switch_pid_for_children(&pfc_entered, NULL);
 }
 
 static int __restore_task_with_children(void *_arg)
@@ -3501,6 +3580,13 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 	 * Note, that the task_args itself is inside the 3rd section and (!)
 	 * it gets unmapped at the very end of __export_restore_task
 	 */
+
+	task_args->pidns_for_children = 0;
+	if (current->ids && current->ids->has_pid_for_children_ns_id) {
+		struct ns_id *ns = lookup_ns_by_id(current->ids->pid_for_children_ns_id, &pid_ns_desc);
+
+		task_args->pidns_for_children = ns->pid.init_pid ?: -1;
+	}
 
 	task_args->proc_fd = dup(get_service_fd(PROC_FD_OFF));
 	if (task_args->proc_fd < 0) {

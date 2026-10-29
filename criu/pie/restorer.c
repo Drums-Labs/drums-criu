@@ -2305,6 +2305,48 @@ static int restore_madv_guard_regions(struct task_restore_args *args)
 }
 
 /*
+ * Give the task its pid namespace for children. It is done once the threads
+ * are created, as a task can't create threads in another pid namespace
+ * than its own.
+ */
+static int restore_pidns_for_children(struct task_restore_args *args)
+{
+	char path[32], *s;
+	long ret;
+	int fd, n;
+
+	if (!args->pidns_for_children)
+		return 0;
+
+	if (args->pidns_for_children < 0) {
+		ret = sys_unshare(CLONE_NEWPID);
+		if (ret) {
+			pr_err("Can't unshare the pid namespace for children: %ld\n", ret);
+			return -1;
+		}
+		return 0;
+	}
+
+	/* "<pid>/ns/pid", the number ends at the end of the buffer it is given */
+	n = std_vprint_num(path, sizeof(path) - sizeof("/ns/pid"), args->pidns_for_children, &s);
+	memcpy(s + n, "/ns/pid", sizeof("/ns/pid"));
+	fd = sys_openat(args->proc_fd, s, O_RDONLY, 0);
+	if (fd < 0) {
+		pr_err("Can't open %s: %d\n", s, fd);
+		return -1;
+	}
+
+	ret = sys_setns(fd, CLONE_NEWPID);
+	sys_close(fd);
+	if (ret) {
+		pr_err("Can't enter the pid namespace for children %s: %ld\n", s, ret);
+		return -1;
+	}
+
+	return 0;
+}
+
+/*
  * The main routine to restore task via sigreturn.
  * This one is very special, we never return there
  * but use sigreturn facility to restore core registers
@@ -2802,6 +2844,9 @@ __visible long __export_restore_task(struct task_restore_args *args)
 		if (fd >= 0)
 			sys_close(fd);
 	}
+
+	if (restore_pidns_for_children(args))
+		goto core_restore_end;
 
 	restore_rlims(args);
 

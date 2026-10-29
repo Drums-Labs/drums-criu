@@ -393,7 +393,10 @@ mount -t cgroup -o devices,freezer none devices,freezer
     parent pid namespace. On *restore*, the nested pid namespaces are
     created again and every task gets the same pid at every level. All
     nested pid namespaces must be owned by the user namespace of the root
-    task. Without this option, *dump* refuses nested pid namespaces.
+    task. A task may create its children in another pid namespace than
+    its own (after *unshare*(CLONE_NEWPID) or *setns*(2)); that namespace
+    is kept too, even if it has no init yet. Without this option, *dump*
+    refuses nested pid namespaces.
 
 *-c, --compress*::
     Enable LZ4 compression of memory pages during *dump*.
