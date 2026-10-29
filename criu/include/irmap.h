@@ -4,6 +4,7 @@
 #include "images/fh.pb-c.h"
 
 char *irmap_lookup(unsigned int s_dev, unsigned long i_ino);
+char *irmap_cache_peek(unsigned int s_dev, unsigned long i_ino);
 int irmap_queue_cache(unsigned int dev, unsigned long ino, FhEntry *fh);
 int irmap_predump_prep(void);
 int irmap_predump_run(void);
