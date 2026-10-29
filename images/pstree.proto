@@ -2,10 +2,30 @@
 
 syntax = "proto2";
 
+/* A pid (or tid, pgid, sid) at every pid namespace level, see below. */
+message pstree_ns_ids {
+	repeated uint32			id		= 1;
+}
+
 message pstree_entry {
 	required uint32			pid		= 1;
 	required uint32			ppid		= 2;
 	required uint32			pgid		= 3;
 	required uint32			sid		= 4;
 	repeated uint32			threads		= 5;
+
+	/*
+	 * The ids of the task at every pid namespace level, from the pid
+	 * namespace of the root task down to the task's own one, as the
+	 * NSpid, NSpgid and NSsid lines of /proc/<pid>/status show them.
+	 * The last entry is the one in pid, pgid and sid. A task in the
+	 * pid namespace of the root task has one level. ns_threads has
+	 * the NSpid levels of every thread, in the order of threads.
+	 *
+	 * Images without these fields have one level for every task.
+	 */
+	repeated uint32			ns_pid		= 6;
+	repeated uint32			ns_pgid		= 7;
+	repeated uint32			ns_sid		= 8;
+	repeated pstree_ns_ids		ns_threads	= 9;
 }
