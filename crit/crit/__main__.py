@@ -118,12 +118,18 @@ class ps_item:
         self.kids = []
 
 
-def show_ps(p, opts, depth=0):
-    print("%7d%7d%7d   %s%s" %
-          (p.pid, get_task_id(p.p, 'pgid'), get_task_id(p.p, 'sid'), ' ' *
-           (4 * depth), p.core['tc']['comm']))
+def ns_pids(p):
+    return '/'.join(str(i) for i in p.get('ns_pid', []))
+
+
+def show_ps(p, opts, depth=0, nested=False):
+    line = "%7d%7d%7d   " % (p.pid, get_task_id(p.p, 'pgid'),
+                             get_task_id(p.p, 'sid'))
+    if nested:
+        line += "%-15s" % ns_pids(p.p)
+    print(line + ' ' * (4 * depth) + p.core['tc']['comm'])
     for kid in p.kids:
-        show_ps(kid, opts, depth + 1)
+        show_ps(kid, opts, depth + 1, nested)
 
 
 def explore_ps(opts):
@@ -147,8 +153,13 @@ def explore_ps(opts):
         pp = pss[p.ppid]
         pp.kids.append(p)
 
-    print("%7s%7s%7s   %s" % ('PID', 'PGID', 'SID', 'COMM'))
-    show_ps(psr, opts)
+    # Show the pids at every pid namespace level if a task has more than one
+    nested = any(len(p.p.get('ns_pid', [])) > 1 for p in pss.values())
+    if nested:
+        print("%7s%7s%7s   %-15s%s" % ('PID', 'PGID', 'SID', 'NSPID', 'COMM'))
+    else:
+        print("%7s%7s%7s   %s" % ('PID', 'PGID', 'SID', 'COMM'))
+    show_ps(psr, opts, nested=nested)
 
 
 files_img = None
