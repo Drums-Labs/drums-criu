@@ -3271,6 +3271,11 @@ int read_userns_tree(void)
 		close(dfd);
 		return -1;
 	}
+	/*
+	 * The dup()-ed fd shares its offset with IMG_FD_OFF, which may have been
+	 * read to its end already (the image check of a template restore).
+	 */
+	rewinddir(d);
 
 	while ((de = readdir(d))) {
 		unsigned int id;
