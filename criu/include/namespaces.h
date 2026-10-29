@@ -143,6 +143,19 @@ struct ns_id {
 		struct {
 			UsernsEntry *e;
 		} user;
+
+		/*
+		 * A pid namespace nested below the one of the root task
+		 * (--nested-pidns): its parent pid namespace, the pid of its
+		 * init in the pid namespace of the root task, and how many
+		 * levels it is below that one. init_pid is 0 for the other
+		 * pid namespaces.
+		 */
+		struct {
+			struct ns_id *parent;
+			pid_t init_pid;
+			unsigned int level;
+		} pid;
 	};
 };
 extern struct ns_id *ns_ids;
@@ -164,6 +177,7 @@ extern struct collect_image_info nsfile_cinfo;
 
 extern int walk_namespaces(struct ns_desc *nd, int (*cb)(struct ns_id *, void *), void *oarg);
 extern int collect_namespaces(bool for_dump);
+extern int collect_nested_pid_namespaces(void);
 extern int collect_mnt_namespaces(bool for_dump);
 extern int dump_mnt_namespaces(void);
 extern int dump_namespaces(struct pstree_item *item, unsigned int ns_flags);

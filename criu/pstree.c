@@ -337,9 +337,9 @@ static int fill_pstree_ns_ids(struct pstree_item *root, struct pstree_item *item
 	off = root_levels - 1;
 	nr = di->nr_ns_levels - off;
 
-	if (di->ns_pid[di->nr_ns_levels - 1] != vpid(item)) {
-		pr_warn("Task %d has pid %d at its last pid namespace level, not %d, not dumping its levels\n",
-			item->pid->real, di->ns_pid[di->nr_ns_levels - 1], vpid(item));
+	if (di->ns_pid[off] != vpid(item)) {
+		pr_warn("Task %d has pid %d in the pid namespace of the root task, not %d, not dumping its levels\n",
+			item->pid->real, di->ns_pid[off], vpid(item));
 		return 0;
 	}
 
@@ -395,6 +395,73 @@ static int fill_pstree_ns_ids(struct pstree_item *root, struct pstree_item *item
 	}
 
 	pr_info("\tPid %d: %d pid namespace level(s) below the one of the root task\n", vpid(item), nr - 1);
+	return 0;
+}
+
+/*
+ * With --nested-pidns, the pid, pgid, sid and tids of a task in the images
+ * are its ids in the pid namespace of the root task. The parasite reports
+ * the ids in the task's own pid namespace, which are the same only for the
+ * tasks in the pid namespace of the root task. Take the ids that seize read
+ * at every level.
+ */
+int dump_set_root_pidns_ids(struct pstree_item *item)
+{
+	struct dmp_info *di = dmpi(item);
+	int off = dmpi(root_item)->nr_ns_levels - 1;
+	int last = di->nr_ns_levels - 1;
+
+	if (!opts.nested_pidns || off < 0)
+		return 0;
+
+	if (last < off || !di->ns_pgid || !di->ns_sid) {
+		pr_err("No pid namespace levels for %d\n", item->pid->real);
+		return -1;
+	}
+
+	if (item->pid->state != TASK_DEAD &&
+	    (di->ns_pid[last] != vpid(item) || di->ns_pgid[last] != item->pgid || di->ns_sid[last] != item->sid)) {
+		pr_err("Task %d: pid %d, pgid %d, sid %d, but its last pid namespace level has %d, %d, %d\n",
+		       item->pid->real, vpid(item), item->pgid, item->sid, di->ns_pid[last], di->ns_pgid[last],
+		       di->ns_sid[last]);
+		return -1;
+	}
+
+	item->pid->ns[0].virt = di->ns_pid[off];
+	item->threads[0].ns[0].virt = di->ns_pid[off];
+	item->pgid = di->ns_pgid[off];
+	item->sid = di->ns_sid[off];
+
+	if (last != off)
+		pr_info("Task %d: pid %d, pgid %d, sid %d in the pid namespace of the root task\n", item->pid->real,
+			vpid(item), item->pgid, item->sid);
+	return 0;
+}
+
+/* The same as above for the thread @i of a task */
+int dump_set_root_pidns_tid(struct pstree_item *item, int i)
+{
+	struct dmp_info *di = dmpi(item);
+	int off = dmpi(root_item)->nr_ns_levels - 1;
+	int last = di->nr_ns_levels - 1;
+	pid_t *tids;
+
+	if (!opts.nested_pidns || off < 0)
+		return 0;
+
+	if (last < off || !di->thread_ns_pid) {
+		pr_err("No pid namespace levels for thread %d\n", item->threads[i].real);
+		return -1;
+	}
+
+	tids = di->thread_ns_pid + i * di->nr_ns_levels;
+	if (tids[last] != item->threads[i].ns[0].virt) {
+		pr_err("Thread %d: tid %d, but its last pid namespace level has %d\n", item->threads[i].real,
+		       item->threads[i].ns[0].virt, tids[last]);
+		return -1;
+	}
+
+	item->threads[i].ns[0].virt = tids[off];
 	return 0;
 }
 

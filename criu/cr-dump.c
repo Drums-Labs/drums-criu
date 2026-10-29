@@ -927,6 +927,9 @@ static int dump_task_thread(struct parasite_ctl *parasite_ctl, const struct pstr
 		pr_err("Can't dump thread for pid %d\n", pid);
 		goto err;
 	}
+	ret = dump_set_root_pidns_tid((struct pstree_item *)item, id);
+	if (ret)
+		goto err;
 	pstree_insert_pid(tid);
 
 	core->thread_core->creds->lsm_profile = dmpi(item)->thread_lsms[id]->profile;
@@ -1254,7 +1257,11 @@ static int dump_zombies(void)
 			continue;
 
 		if (vpid(item) < 0) {
-			if (!pidns)
+			if (opts.nested_pidns && dmpi(root_item)->nr_ns_levels) {
+				/* Seize read the pid of the zombie at every level */
+				if (dump_set_root_pidns_ids(item))
+					goto err;
+			} else if (!pidns)
 				item->pid->ns[0].virt = item->pid->real;
 			else if (root_item == item) {
 				pr_err("A root task is dead\n");
@@ -1387,6 +1394,10 @@ static int pre_dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie
 	}
 
 	item->pid->ns[0].virt = misc.pid;
+	item->sid = misc.sid;
+	item->pgid = misc.pgid;
+	if (dump_set_root_pidns_ids(item))
+		goto err_cure;
 
 	mdc.pre_dump = true;
 	mdc.lazy = false;
@@ -1523,9 +1534,11 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 
 	item->pid->ns[0].virt = misc.pid;
 	item->threads[0].ns[0].virt = misc.pid;
-	pstree_insert_pid(item->pid);
 	item->sid = misc.sid;
 	item->pgid = misc.pgid;
+	if (dump_set_root_pidns_ids(item))
+		goto err_cure;
+	pstree_insert_pid(item->pid);
 
 	pr_info("sid=%d pgid=%d pid=%d\n", item->sid, item->pgid, vpid(item));
 
@@ -2095,6 +2108,9 @@ int cr_dump_tasks(pid_t pid)
 		goto err;
 
 	if (collect_pstree_ids())
+		goto err;
+
+	if (opts.nested_pidns && collect_nested_pid_namespaces())
 		goto err;
 
 	if (network_lock())

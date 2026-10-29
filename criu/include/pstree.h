@@ -107,6 +107,8 @@ static inline bool task_alive(struct pstree_item *i)
 }
 
 extern void free_pstree(struct pstree_item *root_item);
+extern int dump_set_root_pidns_ids(struct pstree_item *item);
+extern int dump_set_root_pidns_tid(struct pstree_item *item, int i);
 extern struct pstree_item *__alloc_pstree_item(bool rst);
 #define alloc_pstree_item() __alloc_pstree_item(false)
 extern int init_pstree_helper(struct pstree_item *ret);
