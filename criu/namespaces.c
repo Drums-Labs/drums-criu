@@ -491,7 +491,8 @@ static unsigned int generate_ns_id(int pid, unsigned int kid, struct ns_desc *nd
 			root_ns_mask |= nd->cflag;
 			type = NS_ROOT;
 		} else if ((nd->cflag & ~CLONE_SUBNS) &&
-			   !(opts.nested_pidns && (nd == &pid_ns_desc || nd == &user_ns_desc))) {
+			   !(opts.nested_pidns && (nd == &pid_ns_desc || nd == &user_ns_desc || nd == &uts_ns_desc ||
+						   nd == &ipc_ns_desc))) {
 			pr_err("Can't dump nested %s namespace for %d\n", nd->str, pid);
 			return 0;
 		}
@@ -2307,6 +2308,18 @@ bool has_nested_net_ns(void)
 
 	for (ns = ns_ids; ns != NULL; ns = ns->next)
 		if (ns->nd == &net_ns_desc && ns->type == NS_OTHER)
+			return true;
+
+	return false;
+}
+
+/* On dump, a task is in a uts or ipc namespace other than the one of the root task */
+bool has_nested_uts_ipc_ns(void)
+{
+	struct ns_id *ns;
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next)
+		if ((ns->nd == &uts_ns_desc || ns->nd == &ipc_ns_desc) && ns->type == NS_OTHER)
 			return true;
 
 	return false;

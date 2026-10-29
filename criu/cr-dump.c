@@ -2325,8 +2325,8 @@ int cr_dump_tasks(pid_t pid)
 	if (cr_dump_shmem())
 		goto err;
 
-	/* With --nested-pidns, nested net namespaces are dumped in the one of criu too */
-	if (root_ns_mask || (opts.nested_pidns && has_nested_net_ns())) {
+	/* With --nested-pidns, nested net, uts and ipc namespaces are dumped in the ones of criu too */
+	if (root_ns_mask || (opts.nested_pidns && (has_nested_net_ns() || has_nested_uts_ipc_ns()))) {
 		if (dump_namespaces(root_item, root_ns_mask))
 			goto err;
 	}
