@@ -439,6 +439,14 @@ extern char *resolve_mountpoint(char *path);
 extern int cr_close_range(unsigned int fd, unsigned int max_fd, unsigned int flags);
 
 /*
+ * The kernel allows MAX_PID_NS_LEVEL (32) nested pid namespaces below the
+ * initial one, so a task has at most this many NSpid entries.
+ */
+#define MAX_PID_NS_LEVELS 33
+
+extern int parse_ns_ids(const char *str, pid_t *ids, int max);
+
+/*
  * Timestamp structure for the timestamps in struct statx.
  *
  * tv_sec holds the number of seconds before (negative) or after (positive)

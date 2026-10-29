@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <signal.h>
 #include <unistd.h>
@@ -2238,4 +2239,40 @@ int set_opts_cap_eff(void)
 		memcpy(&opts.cap_eff[i], &cap_data[i].effective, sizeof(u32));
 
 	return 0;
+}
+
+/*
+ * Parse the values of an NSpid, NSpgid or NSsid line of /proc/<pid>/status,
+ * the part after the colon: one id per pid namespace level, outermost first,
+ * separated by tabs. Returns the number of ids put in @ids or -1 if the line
+ * is malformed or has more than @max ids.
+ */
+int parse_ns_ids(const char *str, pid_t *ids, int max)
+{
+	int nr = 0;
+
+	while (1) {
+		char *end;
+		long id;
+
+		while (*str == ' ' || *str == '\t')
+			str++;
+		if (*str == '\0' || *str == '\n')
+			break;
+
+		if (nr == max)
+			return -1;
+
+		errno = 0;
+		id = strtol(str, &end, 10);
+		if (errno || end == str || id < 0 || id > INT_MAX)
+			return -1;
+		if (*end != '\0' && *end != '\n' && *end != ' ' && *end != '\t')
+			return -1;
+
+		ids[nr++] = id;
+		str = end;
+	}
+
+	return nr;
 }
