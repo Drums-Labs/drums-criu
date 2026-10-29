@@ -1591,13 +1591,16 @@ int restore_nested_proc_mounts(struct pstree_item *item)
 {
 	struct mount_info *mi;
 
-	if (opts.mntns_compat_mode || !(root_ns_mask & CLONE_NEWNS))
+	if (opts.mntns_compat_mode || !((root_ns_mask & CLONE_NEWNS) || mnt_ns_copy_mode()))
 		return 0;
 	if (!item->parent || !item->ids || rst_own_pid(item) != INIT_PID)
 		return 0;
 
 	for (mi = mntinfo; mi != NULL; mi = mi->next) {
 		if (mi->fstype->code != FSTYPE__PROC || mi->proc_pidns_id != item->ids->pid_ns_id)
+			continue;
+		/* A copied mount namespace not made yet gets the proc made by now */
+		if (mi->nsid->mnt.copy && !futex_get(&mi->nsid->mnt.built))
 			continue;
 		if (replace_proc_mount(mi))
 			return -1;

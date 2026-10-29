@@ -1554,6 +1554,7 @@ static int prepare_pstree_kobj_ids(void)
 		} else if (cflags & ~((root_ns_mask & CLONE_SUBNS) | (rst_pidns_level(item) ? CLONE_NEWPID : 0) |
 				      (rst_has_nested_userns() ? CLONE_NEWUSER : 0) |
 				      (ns_per_id ? CLONE_NEWUTS | CLONE_NEWIPC : 0) |
+				      (rst_copied_mnt_ns_img(item->ids->mnt_ns_id) ? CLONE_NEWNS : 0) |
 				      (rst_net_ns_in_userns(item) ? CLONE_NEWNET : 0))) {
 			/*
 			 * Namespaces from CLONE_SUBNS can be nested, but in

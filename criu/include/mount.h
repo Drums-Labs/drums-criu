@@ -97,6 +97,18 @@ struct mount_info {
 	/* A tmpfs: the id of the nested user namespace that owns it, 0 if none */
 	unsigned int sb_userns_id;
 
+	/*
+	 * A mount of a copied mount namespace, see mount-copy.c: it is a copy
+	 * of a mount of the base namespace (on dump, copied_from is that
+	 * mount; on restore, the live one while the copy is made), and the
+	 * fd of the mount while the namespace is built.
+	 */
+	bool copied;
+	bool copy_used;
+	struct mount_info *copied_from;
+	struct live_mnt *copy_live;
+	int rst_fd;
+
 	char *external;
 	bool internal_sharing;
 
@@ -129,6 +141,17 @@ struct mount_info {
 extern struct mount_info *mntinfo;
 extern int tmpfs_sb_owner(struct mount_info *pm, unsigned int *userns_id);
 extern struct mount_info *mnt_build_tree(struct mount_info *list);
+
+struct MntEntry;
+struct live_mnt;
+extern bool mnt_ns_copy_mode(void);
+extern int collect_mnt_ns_copies(bool *done);
+extern void dump_mnt_copy_fields(struct mount_info *pm, struct MntEntry *me);
+extern void rst_mnt_copy_mode(void);
+extern bool rst_copied_mnt_ns_img(unsigned int id);
+extern int rst_get_copied_mnt_ns(struct ns_id *ns);
+extern int prepare_copied_mnt_ns(void);
+extern int restore_task_copied_mnt_ns(struct pstree_item *item);
 extern int mnt_fsmount(struct mount_info *mi, const char *fstype, unsigned long sflags, unsigned long mflags,
 		       struct ns_id *userns);
 

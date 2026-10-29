@@ -126,6 +126,15 @@ struct ns_id {
 			struct mount_info *mntinfo_tree;
 			int nsfd_id;
 			int root_fd_id;
+			/*
+			 * A copied mount namespace (mount-copy.c): its base on
+			 * dump, the id of the base on restore (0 for the one of
+			 * criu), and if it is made yet.
+			 */
+			struct ns_id *base;
+			unsigned int base_id;
+			bool copy;
+			futex_t built;
 		} mnt;
 
 		struct {

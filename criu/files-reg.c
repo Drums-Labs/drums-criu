@@ -1798,7 +1798,8 @@ int dump_one_reg_file(int lfd, u32 id, const struct fd_parms *p)
 		return -1;
 	}
 
-	if (p->mnt_id >= 0 && (root_ns_mask & CLONE_NEWNS)) {
+	/* With copied mount namespaces, the root task is in the one of criu */
+	if (p->mnt_id >= 0 && ((root_ns_mask & CLONE_NEWNS) || mnt_ns_copy_mode())) {
 		rfe.mnt_id = p->mnt_id;
 		rfe.has_mnt_id = true;
 	}

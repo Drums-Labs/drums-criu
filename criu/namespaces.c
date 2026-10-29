@@ -1933,6 +1933,9 @@ int prepare_namespace(struct pstree_item *item, unsigned long clone_flags)
 	if (prepare_nested_uts_ipc_ns())
 		goto out;
 
+	if (prepare_copied_mnt_ns())
+		goto out;
+
 	/*
 	 * This one is special -- there can be several mount
 	 * namespaces and prepare_mnt_ns handles them itself.
