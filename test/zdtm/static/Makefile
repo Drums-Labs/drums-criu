@@ -196,6 +196,9 @@ TST_NOFILE	:=				\
 		netns				\
 		netns-dev			\
 		session01			\
+		pidns_nested02			\
+		pidns_nested03			\
+		pidns_nested04			\
 		session02			\
 		session03			\
 		socket-ext			\
@@ -651,6 +654,12 @@ uptime_grow:		LDLIBS += -lrt -pthread
 unlink_largefile:	CFLAGS += -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE
 inotify_system_nodel:	CFLAGS += -DNO_DEL
 pthread00:		LDLIBS += -pthread
+pidns_nested02:		CFLAGS += -DNEST_DEPTH=2
+pidns_nested02:		LDLIBS += -pthread
+pidns_nested03:		CFLAGS += -DNEST_DEPTH=3
+pidns_nested03:		LDLIBS += -pthread
+pidns_nested04:		CFLAGS += -DNEST_DEPTH=4
+pidns_nested04:		LDLIBS += -pthread
 rlimits01:		LDLIBS += -pthread
 pthread00-pac:		CFLAGS += ${PAC_CFLAGS}
 pthread00-pac:		LDLIBS += -pthread
