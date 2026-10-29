@@ -176,6 +176,7 @@ struct ns_id {
 			pid_t init_pid;
 			unsigned int level;
 			futex_t created;
+			int cursor; /* 1 + the ns_last_pid helper slot, 0 for none */
 		} pid;
 	};
 };
@@ -209,6 +210,9 @@ extern int prepare_userns_tree(bool before_root);
 extern int enter_pid_ns_in_userns(struct ns_id *ns);
 extern int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce);
 extern int restore_task_userns(struct pstree_item *item);
+extern int rst_tid_cursors(struct pstree_item *item, int *slots);
+extern int request_pidns_cursor(struct pstree_item *item);
+extern int stop_pidns_cursord(void);
 extern int collect_mnt_namespaces(bool for_dump);
 extern int dump_mnt_namespaces(void);
 extern int dump_namespaces(struct pstree_item *item, unsigned int ns_flags);

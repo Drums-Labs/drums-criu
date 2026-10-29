@@ -1733,6 +1733,9 @@ static int __restore_task_with_children(void *_arg)
 	if (log_init_by_pid(vpid(current)))
 		goto err;
 
+	if (request_pidns_cursor(current))
+		goto err;
+
 	if (current->parent == NULL) {
 		/*
 		 * The root task has to be in its namespaces before executing
@@ -2429,6 +2432,11 @@ skip_ns_bouncing:
 		goto out_kill;
 
 	ret = stop_usernsd();
+	if (ret < 0)
+		goto out_kill;
+
+	/* All threads are created */
+	ret = stop_pidns_cursord();
 	if (ret < 0)
 		goto out_kill;
 
@@ -3633,6 +3641,9 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 	 * Note, that the task_args itself is inside the 3rd section and (!)
 	 * it gets unmapped at the very end of __export_restore_task
 	 */
+
+	/* The levels where a helper sets ns_last_pid for the threads */
+	task_args->nr_tid_inner = rst_tid_cursors(current, task_args->tid_cursor);
 
 	task_args->pidns_for_children = 0;
 	if (current->ids && current->ids->has_pid_for_children_ns_id) {

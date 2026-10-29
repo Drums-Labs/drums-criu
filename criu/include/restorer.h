@@ -251,6 +251,15 @@ struct task_restore_args {
 	 */
 	pid_t pidns_for_children;
 
+	/*
+	 * A task in a nested user namespace sets the tids of its threads
+	 * with clone3() only at the nr_tid_inner innermost levels (-1 for
+	 * all). At the other ones (set_tid index i), the ns_last_pid helper
+	 * of slot tid_cursor[i] in task_entries sets them.
+	 */
+	int nr_tid_inner;
+	int tid_cursor[MAX_PID_NS_LEVELS];
+
 	int seccomp_mode;
 
 	bool compatible_mode;

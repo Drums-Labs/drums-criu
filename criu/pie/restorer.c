@@ -2304,6 +2304,55 @@ static int restore_madv_guard_regions(struct task_restore_args *args)
 	return 0;
 }
 
+/* Ask the ns_last_pid helper of @slot to do @op with @value */
+static int pidns_cursor_call(int slot, int op, int value)
+{
+	struct pidns_cursor *c;
+	uint32_t req;
+
+	if (slot < 0 || slot >= task_entries_local->nr_pidns_cursors) {
+		pr_err("No ns_last_pid helper for a pid namespace level\n");
+		return -1;
+	}
+	c = &task_entries_local->pidns_cursors[slot];
+
+	futex_wait_while_eq(&c->ready, 0);
+	if (futex_get(&c->ready) != 1) {
+		pr_err("The ns_last_pid helper of slot %d is not running\n", slot);
+		return -1;
+	}
+
+	c->op = op;
+	c->value = value;
+	req = futex_get(&c->req) + 1;
+	futex_set_and_wake(&c->req, req);
+	futex_wait_until(&c->ack, req);
+
+	return c->ret;
+}
+
+/*
+ * The task is in a nested user namespace and can't set the tid of a thread
+ * with clone3() at the outer levels (see rst_tid_cursors()). Set ns_last_pid
+ * there so that the kernel gives the tid, or check that it did (@op).
+ */
+static int set_thread_cursors(struct task_restore_args *args, struct thread_restore_args *t, int op)
+{
+	int i;
+
+	for (i = args->nr_tid_inner; i < t->nr_set_tid; i++) {
+		pid_t tid = t->set_tid[i];
+
+		if (pidns_cursor_call(args->tid_cursor[i], op, op == PIDNS_CURSOR_SET ? tid - 1 : tid)) {
+			pr_err("Can't %s the tid %d of thread %d at a pid namespace level\n",
+			       op == PIDNS_CURSOR_SET ? "set" : "get", tid, t->pid);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
 /*
  * Give the task its pid namespace for children. It is done once the threads
  * are created, as a task can't create threads in another pid namespace
@@ -2802,6 +2851,14 @@ __visible long __export_restore_task(struct task_restore_args *args)
 					c_args.set_tid = ptr_to_u64(&thread_pid);
 					c_args.set_tid_size = 1;
 				}
+				if (args->nr_tid_inner >= 0 && args->nr_tid_inner < thread_args[i].nr_set_tid) {
+					if (set_thread_cursors(args, &thread_args[i], PIDNS_CURSOR_SET)) {
+						mutex_unlock(&task_entries_local->last_pid_mutex);
+						goto core_restore_end;
+					}
+					c_args.set_tid = args->nr_tid_inner ? ptr_to_u64(thread_args[i].set_tid) : 0;
+					c_args.set_tid_size = args->nr_tid_inner;
+				}
 				c_args.flags = clone_flags;
 				/* The kernel does stack + stack_size. */
 				c_args.stack = new_sp - RESTORE_STACK_SIZE;
@@ -2835,6 +2892,14 @@ __visible long __export_restore_task(struct task_restore_args *args)
 			if (ret != thread_args[i].pid) {
 				pr_err("Unable to create a thread: %ld\n", ret);
 				sys_close(fd);
+				mutex_unlock(&task_entries_local->last_pid_mutex);
+				goto core_restore_end;
+			}
+
+			/* Nobody else took a pid at those levels in between */
+			if (args->has_clone3_set_tid && args->nr_tid_inner >= 0 &&
+			    args->nr_tid_inner < thread_args[i].nr_set_tid &&
+			    set_thread_cursors(args, &thread_args[i], PIDNS_CURSOR_CHECK)) {
 				mutex_unlock(&task_entries_local->last_pid_mutex);
 				goto core_restore_end;
 			}

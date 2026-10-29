@@ -39,6 +39,9 @@
 
 #include "protobuf.h"
 #include "util.h"
+#include "rst_info.h"
+#include "clone-noasan.h"
+#include "common/scm.h"
 #include "images/ns.pb-c.h"
 #include "images/userns.pb-c.h"
 #include "images/creds.pb-c.h"
@@ -3023,7 +3026,10 @@ out:
  * created by a helper inside that user namespace with unshare(), the parent
  * of its init enters it with setns() and forks the init with set_tid. Each
  * task enters its user namespace at the end of its restore in criu, before
- * the restorer runs.
+ * the restorer runs. The restorer then creates the threads. It can set the
+ * tids only at the inner levels owned by the user namespace of the task, at
+ * the other ones a helper of criu in that pid namespace sets ns_last_pid
+ * before each thread is created (see rst_tid_cursors()).
  */
 static bool userns_tree_images;
 
@@ -3458,6 +3464,9 @@ out_mask:
 	return fd;
 }
 
+static int prepare_pidns_cursors(void);
+static int start_pidns_cursord(void);
+
 /*
  * Create the user namespaces nested below the one of the root task, parents
  * first. Called by criu before it forks the root task if the root task is
@@ -3519,7 +3528,11 @@ int prepare_userns_tree(bool before_root)
 	}
 
 	close_safe(&top_fd);
-	return 0;
+
+	if (prepare_pidns_cursors())
+		return -1;
+
+	return start_pidns_cursord();
 err:
 	close_safe(&top_fd);
 	return -1;
@@ -3755,6 +3768,394 @@ int restore_task_userns(struct pstree_item *item)
 	else
 		pr_info("Entered user namespace %u\n", ns->id);
 	close(fd);
+
+	return ret;
+}
+
+/* @desc is @ns or nested below it */
+static bool userns_below(struct ns_id *desc, struct ns_id *ns)
+{
+	for (; desc != NULL; desc = desc->user.parent)
+		if (desc == ns)
+			return true;
+
+	return false;
+}
+
+/*
+ * A task in a nested user namespace can set its tids with clone3() only at
+ * the pid namespace levels owned by its user namespace or one below it, and
+ * set_tid holds the innermost levels. Returns how many levels from the
+ * innermost one it can set, or -1 if it can set them all. For the other
+ * levels (set_tid index i), @slots[i] is the ns_last_pid helper slot, or -1
+ * if there is no helper yet.
+ */
+int rst_tid_cursors(struct pstree_item *item, int *slots)
+{
+	struct ns_id *userns, *ns;
+	int i, nr, inner = 0;
+
+	userns = rst_task_userns(item);
+	if (!userns)
+		return -1;
+
+	nr = rst_pidns_level(item) + 1;
+	ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+	for (i = 0; i < nr; i++) {
+		BUG_ON(!ns);
+		if (inner == i && userns_below(ns->user_ns, userns))
+			inner++;
+		else
+			slots[i] = ns->pid.cursor - 1;
+		ns = ns->pid.parent;
+	}
+
+	return inner;
+}
+
+static bool rst_id_used(pid_t id)
+{
+	struct pstree_item *item;
+	int l, t;
+
+	for_each_pstree_item(item) {
+		if (item->pgid == id || item->sid == id)
+			return true;
+		for (l = 0; l <= rst_pidns_level(item); l++) {
+			if (rst_pid_at(item, l) == id)
+				return true;
+			for (t = 0; t < item->nr_threads; t++)
+				if (rst_tid_at(item, t, l) == id)
+					return true;
+		}
+	}
+
+	return false;
+}
+
+/* The kernel never gives the pids below it to tasks other than the first ones */
+#define CURSOR_MIN_PID 300
+
+static pid_t pidns_cursord_pid;
+
+/* Give a ns_last_pid helper to every pid namespace where a restorer needs one */
+static int prepare_pidns_cursors(void)
+{
+	int slots[MAX_PID_NS_LEVELS], i, nr, inner, fd;
+	struct pstree_item *item;
+	pid_t pid_max = 0, cand;
+	char buf[32];
+	ssize_t len;
+
+	for_each_pstree_item(item) {
+		struct ns_id *ns;
+
+		if (item->pid->state == TASK_DEAD || item->nr_threads < 2)
+			continue;
+
+		inner = rst_tid_cursors(item, slots);
+		if (inner < 0)
+			continue;
+
+		nr = rst_pidns_level(item) + 1;
+		ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+		for (i = 0; i < nr; i++, ns = ns->pid.parent) {
+			struct pidns_cursor *c;
+
+			if (i < inner || ns->pid.cursor)
+				continue;
+
+			if (task_entries->nr_pidns_cursors == MAX_PIDNS_CURSORS) {
+				pr_err("Too many pid namespaces need a ns_last_pid helper\n");
+				return -1;
+			}
+
+			if (!pid_max) {
+				fd = open_proc(PROC_GEN, "sys/kernel/pid_max");
+				if (fd < 0)
+					return -1;
+				len = read(fd, buf, sizeof(buf) - 1);
+				close(fd);
+				if (len <= 0) {
+					pr_perror("Can't read pid_max");
+					return -1;
+				}
+				buf[len] = 0;
+				pid_max = atoi(buf);
+				cand = pid_max - 1;
+			}
+
+			/* A pid that no task of the images has at any level */
+			while (cand > CURSOR_MIN_PID && rst_id_used(cand))
+				cand--;
+			if (cand <= CURSOR_MIN_PID) {
+				pr_err("No free pid for a ns_last_pid helper\n");
+				return -1;
+			}
+
+			c = &task_entries->pidns_cursors[task_entries->nr_pidns_cursors];
+			memset(c, 0, sizeof(*c));
+			c->helper_pid = cand--;
+			c->nr_levels = ns->pid.level + 1;
+			ns->pid.cursor = ++task_entries->nr_pidns_cursors;
+			pr_info("Pid namespace %u gets a ns_last_pid helper (slot %d, pid %d)\n", ns->id,
+				ns->pid.cursor - 1, c->helper_pid);
+		}
+	}
+
+	return 0;
+}
+
+
+struct pidns_cursord_req {
+	int slot; /* -1 to stop */
+};
+
+static int pidns_cursor_helper(void *arg)
+{
+	struct pidns_cursor *c = arg;
+	uint32_t seen = 0;
+	char buf[32];
+	int fd;
+
+	if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)) {
+		pr_perror("Can't set the parent death signal");
+		goto err;
+	}
+	if (getpid() != c->helper_pid) {
+		pr_err("The ns_last_pid helper has pid %d, not %d\n", getpid(), c->helper_pid);
+		goto err;
+	}
+	fd = open_proc_rw(PROC_GEN, "sys/kernel/ns_last_pid");
+	if (fd < 0)
+		goto err;
+
+	futex_set_and_wake(&c->ready, 1);
+
+	while (1) {
+		ssize_t len;
+
+		futex_wait_while_eq(&c->req, seen);
+		seen = futex_get(&c->req);
+
+		c->ret = -1;
+		if (c->op == PIDNS_CURSOR_SET) {
+			len = snprintf(buf, sizeof(buf), "%d", c->value);
+			if (lseek(fd, 0, SEEK_SET) == 0 && write(fd, buf, len) == len)
+				c->ret = 0;
+		} else if (c->op == PIDNS_CURSOR_CHECK) {
+			len = lseek(fd, 0, SEEK_SET) == 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+			if (len > 0) {
+				buf[len] = 0;
+				c->ret = atoi(buf) == c->value ? 0 : -1;
+			}
+		}
+		futex_set_and_wake(&c->ack, seen);
+	}
+err:
+	futex_set_and_wake(&c->ready, 2);
+	return 1;
+}
+
+/*
+ * A daemon of criu that forks the ns_last_pid helpers, each one in its pid
+ * namespace with clone3(), as asked by the init of the namespace. It runs
+ * until stop_pidns_cursord().
+ */
+static int pidns_cursord(int sk)
+{
+	pid_t helpers[MAX_PIDNS_CURSORS];
+	bool started[MAX_PIDNS_CURSORS] = {};
+	int own, n = 0, ret = 0, i;
+
+	signal(SIGCHLD, SIG_DFL);
+	if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)) {
+		pr_perror("Can't set the parent death signal");
+		return 1;
+	}
+
+	own = open("/proc/self/ns/pid", O_RDONLY);
+	if (own < 0) {
+		pr_perror("Can't open the pid namespace");
+		return 1;
+	}
+
+	while (1) {
+		struct pidns_cursord_req req;
+		pid_t set_tid[MAX_PID_NS_LEVELS];
+		struct pidns_cursor *c;
+		pid_t pid;
+		int fd = -1;
+
+		if (recv_fds(sk, &fd, 1, &req, sizeof(req))) {
+			pr_err("pidns: can't receive a request\n");
+			ret = 1;
+			break;
+		}
+		if (req.slot < 0) {
+			close_safe(&fd);
+			break;
+		}
+		if (req.slot >= task_entries->nr_pidns_cursors) {
+			close_safe(&fd);
+			ret = 1;
+			break;
+		}
+		/* criu and the init of the namespace may both ask for it */
+		if (started[req.slot]) {
+			close_safe(&fd);
+			continue;
+		}
+		started[req.slot] = true;
+		c = &task_entries->pidns_cursors[req.slot];
+
+		if (setns(fd, CLONE_NEWPID)) {
+			pr_perror("pidns: can't enter a pid namespace");
+			close(fd);
+			futex_set_and_wake(&c->ready, 2);
+			continue;
+		}
+		close(fd);
+
+		for (i = 0; i < c->nr_levels; i++)
+			set_tid[i] = c->helper_pid;
+		pid = clone3_with_pids_noasan(pidns_cursor_helper, c, 0, SIGCHLD, set_tid, c->nr_levels);
+		if (pid < 0) {
+			pr_perror("pidns: can't fork the ns_last_pid helper %d", c->helper_pid);
+			futex_set_and_wake(&c->ready, 2);
+		} else {
+			helpers[n++] = pid;
+			pr_info("pidns: ns_last_pid helper %d (slot %d)\n", pid, req.slot);
+		}
+
+		if (setns(own, CLONE_NEWPID)) {
+			pr_perror("pidns: can't go back to the own pid namespace");
+			ret = 1;
+			break;
+		}
+	}
+
+	for (i = 0; i < n; i++)
+		kill(helpers[i], SIGKILL);
+	for (i = 0; i < n; i++)
+		waitpid(helpers[i], NULL, 0);
+	close(own);
+
+	return ret;
+}
+
+static int send_pidns_cursord(int slot, int fd)
+{
+	struct pidns_cursord_req req = { .slot = slot };
+	int sk, ret;
+
+	sk = fdstore_get(task_entries->pidns_cursord_sk_id);
+	if (sk < 0)
+		return -1;
+	ret = send_fds(sk, NULL, 0, &fd, 1, &req, sizeof(req));
+	close(sk);
+	if (ret)
+		pr_err("Can't send a request to the pid namespace daemon\n");
+
+	return ret ? -1 : 0;
+}
+
+/* Ask for the ns_last_pid helper of the pid namespace of @pid, if it needs one */
+static int request_pidns_cursor_of(struct ns_id *ns, pid_t pid)
+{
+	int fd, ret;
+
+	if (!ns || !ns->pid.cursor)
+		return 0;
+
+	fd = open_proc(pid, "ns/pid");
+	if (fd < 0)
+		return -1;
+	ret = send_pidns_cursord(ns->pid.cursor - 1, fd);
+	close(fd);
+
+	return ret;
+}
+
+/* Called by a task at the start of its restore: an init asks for the helper of its namespace */
+int request_pidns_cursor(struct pstree_item *item)
+{
+	/* criu may start the daemon after it forks the root task, see start_pidns_cursord() */
+	if (!task_entries->pidns_cursord_started || !item->ids || rst_own_pid(item) != INIT_PID)
+		return 0;
+
+	return request_pidns_cursor_of(lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc), PROC_SELF);
+}
+
+static int start_pidns_cursord(void)
+{
+	struct ns_id *ns;
+	int sk;
+
+	if (!task_entries->nr_pidns_cursors)
+		return 0;
+
+	sk = start_unix_cred_daemon(&pidns_cursord_pid, pidns_cursord, false);
+	if (sk < 0) {
+		pr_err("Can't start the pid namespace daemon\n");
+		return -1;
+	}
+	task_entries->pidns_cursord_sk_id = fdstore_add(sk);
+	close(sk);
+	if (task_entries->pidns_cursord_sk_id < 0)
+		return -1;
+	task_entries->pidns_cursord_started = true;
+
+	/*
+	 * The pid namespace of the root task: criu is in it if the root task
+	 * is not its init. Else the root task asks for it once it runs, or it
+	 * runs already (with a user namespace of its own, the daemon is
+	 * started after the fork).
+	 */
+	ns = lookup_ns_by_id(root_item->ids->pid_ns_id, &pid_ns_desc);
+	if (!ns || !ns->pid.cursor)
+		return 0;
+	if (rst_own_pid(root_item) != INIT_PID) {
+		if (ns->ext_key || (root_ns_mask & CLONE_NEWPID)) {
+			pr_err("Can't have a ns_last_pid helper in the pid namespace of the root task\n");
+			return -1;
+		}
+		return request_pidns_cursor_of(ns, PROC_SELF);
+	}
+	if (root_item->pid->real > 0)
+		return request_pidns_cursor_of(ns, root_item->pid->real);
+
+	return 0;
+}
+
+/* Called by criu once all threads are created */
+int stop_pidns_cursord(void)
+{
+	sigset_t blockmask, oldmask;
+	int status, ret = 0, fd;
+
+	if (!pidns_cursord_pid)
+		return 0;
+
+	sigemptyset(&blockmask);
+	sigaddset(&blockmask, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &blockmask, &oldmask);
+
+	fd = open("/dev/null", O_RDONLY);
+	if (fd < 0 || send_pidns_cursord(-1, fd)) {
+		pr_err("Can't stop the pid namespace daemon\n");
+		kill(pidns_cursord_pid, SIGKILL);
+	}
+	close_safe(&fd);
+
+	if (waitpid(pidns_cursord_pid, &status, 0) != pidns_cursord_pid || !WIFEXITED(status) ||
+	    WEXITSTATUS(status)) {
+		pr_err("The pid namespace daemon failed: %d\n", status);
+		ret = -1;
+	}
+	pidns_cursord_pid = 0;
+
+	sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
 	return ret;
 }

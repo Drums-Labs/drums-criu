@@ -10,6 +10,27 @@
 #include "images/mm.pb-c.h"
 #include "images/core.pb-c.h"
 
+/*
+ * A helper of criu in a pid namespace that writes its ns_last_pid for the
+ * restorer of a task in a nested user namespace, which can't set its tids
+ * at that level with clone3(). See rst_tid_cursors().
+ */
+#define MAX_PIDNS_CURSORS 16
+
+#define PIDNS_CURSOR_SET   1 /* ns_last_pid = value */
+#define PIDNS_CURSOR_CHECK 2 /* is ns_last_pid value? */
+
+struct pidns_cursor {
+	futex_t ready; /* 1 once the helper runs, 2 if it could not start */
+	futex_t req;   /* bumped by the restorer for each request */
+	futex_t ack;   /* set to req by the helper once done */
+	int op;
+	int value;
+	int ret;
+	pid_t helper_pid; /* the pid of the helper at every level */
+	int nr_levels;	  /* the levels from the one of the root task down */
+};
+
 struct task_entries {
 	int nr_threads, nr_tasks, nr_helpers;
 	futex_t nr_in_progress;
@@ -20,6 +41,10 @@ struct task_entries {
 	mutex_t last_pid_mutex;
 	struct decompression_shared_budget decompression_budget;
 	int asyncd_sk_id;
+	int nr_pidns_cursors;
+	struct pidns_cursor pidns_cursors[MAX_PIDNS_CURSORS];
+	bool pidns_cursord_started;
+	int pidns_cursord_sk_id;
 };
 
 struct fdt {
