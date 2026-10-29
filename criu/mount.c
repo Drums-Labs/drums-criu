@@ -110,6 +110,8 @@ static char *ext_mount_lookup(char *key)
  * Single linked list of mount points get from proc/images
  */
 struct mount_info *mntinfo;
+/* On restore, the mounts of copied mount namespaces, see mount-copy.c */
+struct mount_info *copy_mntinfo;
 
 static void mntinfo_add_list(struct mount_info *new)
 {
@@ -228,7 +230,9 @@ static struct mount_info *__lookup_mnt_id(struct mount_info *list, int id)
 
 struct mount_info *lookup_mnt_id(unsigned int id)
 {
-	return __lookup_mnt_id(mntinfo, id);
+	struct mount_info *m = __lookup_mnt_id(mntinfo, id);
+
+	return m ?: __lookup_mnt_id(copy_mntinfo, id);
 }
 
 struct mount_info *lookup_mnt_sdev(unsigned int s_dev)
@@ -3352,7 +3356,8 @@ static int merge_mount_trees(void)
 	for (nsid = ns_ids; nsid; nsid = nsid->next) {
 		struct mount_info *root;
 
-		if (nsid->nd != &mnt_ns_desc)
+		/* Copied mount namespaces are made on their own */
+		if (nsid->nd != &mnt_ns_desc || nsid->mnt.copy)
 			continue;
 
 		root = nsid->mnt.mntinfo_tree;
@@ -3383,7 +3388,7 @@ static int read_copied_mnt_ns_img(void)
 		return 0;
 
 	rst_mnt_copy_mode();
-	if (create_mnt_roots())
+	if (rst_pin_criu_mnt_ns() || create_mnt_roots())
 		return -1;
 
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
@@ -3408,7 +3413,7 @@ static int read_copied_mnt_ns_img(void)
 		pms = head;
 	}
 
-	mntinfo = pms;
+	copy_mntinfo = pms;
 	return 0;
 }
 
@@ -3435,6 +3440,21 @@ int read_mnt_ns_img(void)
 
 		/* mntns root mounts are always directories */
 		nsid->mnt.mntinfo_tree->is_dir = true;
+
+		/* A copied one is not made by mount-v2, see mount-copy.c */
+		if (nsid->mnt.copy) {
+			if (opts.mntns_compat_mode) {
+				pr_err("Copied mount namespaces need mount-v2\n");
+				return -1;
+			}
+			rst_mnt_copy_mode();
+			if (rst_pin_criu_mnt_ns())
+				return -1;
+			futex_init(&nsid->mnt.built);
+			tail->next = copy_mntinfo;
+			copy_mntinfo = head;
+			continue;
+		}
 
 		tail->next = pms;
 		pms = head;
@@ -3527,6 +3547,10 @@ int restore_task_mnt_ns(struct pstree_item *current)
 		}
 
 		BUG_ON(nsid->type == NS_CRIU);
+
+		/* A copied one is made when it is needed first */
+		if (rst_get_copied_mnt_ns(nsid))
+			return -1;
 
 		if (do_restore_task_mnt_ns(nsid))
 			return -1;
@@ -3943,6 +3967,9 @@ int mntns_get_root_fd(struct ns_id *mntns)
 	if (!mntns)
 		return -1;
 
+	if (mntns->mnt.copy && rst_get_copied_mnt_ns(mntns))
+		return -1;
+
 	/*
 	 * All namespaces are restored from the root task and during the
 	 * CR_STATE_FORKING stage the root task has two file descriptors for
@@ -4235,7 +4262,7 @@ static int ns_remount_readonly_mounts(void *arg)
 	struct ns_id *nsid;
 
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-		if (nsid->nd != &mnt_ns_desc)
+		if (nsid->nd != &mnt_ns_desc || nsid->mnt.copy)
 			continue;
 
 		if (__remount_readonly_mounts(nsid))

@@ -758,7 +758,7 @@ static int set_unbindable_v2(void)
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
 		bool ns_has_unbindable = false;
 
-		if (nsid->nd != &mnt_ns_desc)
+		if (nsid->nd != &mnt_ns_desc || nsid->mnt.copy)
 			continue;
 
 		for (mi = mntinfo; mi != NULL; mi = mi->next)
@@ -1384,9 +1384,9 @@ static int pre_create_mount_namespaces(void)
 		goto err;
 	}
 
-	/* restore mount namespaces */
+	/* restore mount namespaces, but the copied ones (mount-copy.c) */
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-		if (nsid->nd != &mnt_ns_desc)
+		if (nsid->nd != &mnt_ns_desc || nsid->mnt.copy)
 			continue;
 
 		if (switch_ns_by_fd(empty_mntns, &mnt_ns_desc, orig_nsfd == -1 ? &orig_nsfd : NULL))
@@ -1451,7 +1451,7 @@ static int assemble_mount_namespaces(void)
 	struct ns_id *nsid;
 
 	for (nsid = ns_ids; nsid != NULL; nsid = nsid->next) {
-		if (nsid->nd != &mnt_ns_desc)
+		if (nsid->nd != &mnt_ns_desc || nsid->mnt.copy)
 			continue;
 
 		nsfd = fdstore_get(nsid->mnt.nsfd_id);
@@ -1599,8 +1599,15 @@ int restore_nested_proc_mounts(struct pstree_item *item)
 	for (mi = mntinfo; mi != NULL; mi = mi->next) {
 		if (mi->fstype->code != FSTYPE__PROC || mi->proc_pidns_id != item->ids->pid_ns_id)
 			continue;
-		/* A copied mount namespace not made yet gets the proc made by now */
-		if (mi->nsid->mnt.copy && !futex_get(&mi->nsid->mnt.built))
+		if (replace_proc_mount(mi))
+			return -1;
+	}
+
+	/* A copied mount namespace not made yet gets the proc made by now */
+	for (mi = copy_mntinfo; mi != NULL; mi = mi->next) {
+		if (mi->fstype->code != FSTYPE__PROC || mi->proc_pidns_id != item->ids->pid_ns_id)
+			continue;
+		if (!futex_get(&mi->nsid->mnt.built))
 			continue;
 		if (replace_proc_mount(mi))
 			return -1;

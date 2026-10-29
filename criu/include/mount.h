@@ -139,6 +139,7 @@ struct mount_info {
 };
 
 extern struct mount_info *mntinfo;
+extern struct mount_info *copy_mntinfo;
 extern int tmpfs_sb_owner(struct mount_info *pm, unsigned int *userns_id);
 extern struct mount_info *mnt_build_tree(struct mount_info *list);
 
@@ -148,6 +149,7 @@ extern bool mnt_ns_copy_mode(void);
 extern int collect_mnt_ns_copies(bool *done);
 extern void dump_mnt_copy_fields(struct mount_info *pm, struct MntEntry *me);
 extern void rst_mnt_copy_mode(void);
+extern int rst_pin_criu_mnt_ns(void);
 extern bool rst_copied_mnt_ns_img(unsigned int id);
 extern int rst_get_copied_mnt_ns(struct ns_id *ns);
 extern int prepare_copied_mnt_ns(void);

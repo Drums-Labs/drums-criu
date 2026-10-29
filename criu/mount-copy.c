@@ -17,6 +17,9 @@
 #include "pstree.h"
 #include "rst_info.h"
 #include "util.h"
+#include "criu-log.h"
+#include <signal.h>
+#include <sys/wait.h>
 #include "xmalloc.h"
 
 #include "image.h"
@@ -60,6 +63,12 @@ bool mnt_ns_copy_mode(void)
 	return copy_mode;
 }
 
+/* The mounts: all of them on dump, the ones of copied mount namespaces on restore */
+static struct mount_info *mnt_list(void)
+{
+	return opts.mode == CR_RESTORE ? copy_mntinfo : mntinfo;
+}
+
 /* @path is @root or below it */
 static bool path_below(const char *path, const char *root)
 {
@@ -88,7 +97,7 @@ static struct mount_info *find_copy_source(struct mount_info *m, struct ns_id *b
 {
 	struct mount_info *b;
 
-	for (b = mntinfo; b != NULL; b = b->next) {
+	for (b = mnt_list(); b != NULL; b = b->next) {
 		if (b->nsid != base || b->copy_used)
 			continue;
 		if (b->s_dev != m->s_dev || strcmp(b->root, m->root) || strcmp(b->ns_mountpoint, m->ns_mountpoint))
@@ -124,7 +133,7 @@ static void unmark_copies(struct ns_id *ns)
 {
 	struct mount_info *m;
 
-	for (m = mntinfo; m != NULL; m = m->next) {
+	for (m = mnt_list(); m != NULL; m = m->next) {
 		if (m->nsid == ns) {
 			m->copied_from = NULL;
 			m->copied = false;
@@ -146,12 +155,21 @@ static int owner_level(struct ns_id *ns)
 	return level;
 }
 
+/* An error, or only information if the namespace can be restored by mount-v2 */
+#define copy_pr(strict, fmt, ...)                         \
+	do {                                              \
+		if (strict)                               \
+			pr_err(fmt, ##__VA_ARGS__);       \
+		else                                      \
+			pr_info(fmt, ##__VA_ARGS__);      \
+	} while (0)
+
 /* A bind source of @m among the other mounts of its namespace */
 static struct mount_info *find_bind_source(struct mount_info *m, bool done_only)
 {
 	struct mount_info *s, *best = NULL;
 
-	for (s = mntinfo; s != NULL; s = s->next) {
+	for (s = mnt_list(); s != NULL; s = s->next) {
 		if (s == m || s->nsid != m->nsid || s->s_dev != m->s_dev || !path_below(m->root, s->root))
 			continue;
 		if (done_only && s->rst_fd < 0)
@@ -166,12 +184,12 @@ static struct mount_info *find_bind_source(struct mount_info *m, bool done_only)
 	return best;
 }
 
-static int check_own_mount(struct mount_info *m)
+static int check_own_mount(struct mount_info *m, bool strict)
 {
 	struct mount_info *s;
 
 	if (m->external || m->need_plugin || m->deleted) {
-		pr_err("Can't dump the external, plugin or deleted mount %d of the copied mount namespace %u\n",
+		copy_pr(strict, "Can't dump the external, plugin or deleted mount %d of the copied mount namespace %u\n",
 		       m->mnt_id, m->nsid->id);
 		return -1;
 	}
@@ -180,18 +198,18 @@ static int check_own_mount(struct mount_info *m)
 		return 0;
 
 	if (m->fstype->code != FSTYPE__TMPFS && m->fstype->code != FSTYPE__PROC) {
-		pr_err("Can't dump the %s mount %d of the copied mount namespace %u: "
+		copy_pr(strict, "Can't dump the %s mount %d of the copied mount namespace %u: "
 		       "only new tmpfs and proc mounts and bind mounts of its mounts are supported\n",
 		       m->fstype->name, m->mnt_id, m->nsid->id);
 		return -1;
 	}
 
 	/* A superblock of the namespace is not in another one but as copies */
-	for (s = mntinfo; s != NULL; s = s->next) {
+	for (s = mnt_list(); s != NULL; s = s->next) {
 		if (s->nsid == m->nsid || s->s_dev != m->s_dev)
 			continue;
 		if (s->nsid->type == NS_CRIU || !s->copied) {
-			pr_err("The %s mount %d of the copied mount namespace %u shares its superblock with mount "
+			copy_pr(strict, "The %s mount %d of the copied mount namespace %u shares its superblock with mount "
 			       "%d of mount namespace %u\n",
 			       m->fstype->name, m->mnt_id, m->nsid->id, s->mnt_id, s->nsid->id);
 			return -1;
@@ -201,21 +219,48 @@ static int check_own_mount(struct mount_info *m)
 	return 0;
 }
 
+static int check_copy(struct ns_id *ns, bool strict)
+{
+	struct mount_info *m;
+
+	if (!ns->mnt.mntinfo_tree->copied) {
+		copy_pr(strict,
+			"The root of mount namespace %u is not a copy of a mount of another one, "
+			"pivot_root() in a copied mount namespace is not supported\n",
+			ns->id);
+		return -1;
+	}
+
+	for (m = mntinfo; m != NULL; m = m->next)
+		if (m->nsid == ns && !m->copied && check_own_mount(m, strict))
+			return -1;
+
+	return 0;
+}
+
 /*
- * Find the base of every nested mount namespace and mark the copied
- * mounts. The bases are chosen among the mount namespace of criu and the
- * nested ones with a less or as nested owner, in that order.
+ * Find the base of the nested mount namespaces and mark their copied
+ * mounts. When the root task is in the mount namespace of criu, every
+ * nested one is a copied one. Else the ones owned by a nested user
+ * namespace are, if they can be: the others are restored by mount-v2 as
+ * before, without the locks of their mounts. The bases are chosen among
+ * the mount namespace of criu (if the root task is in it) and the ones
+ * with a less or as nested owner.
  */
 static int collect_copied_mnt_namespaces(void)
 {
-	struct ns_id *criu_ns, *ns, *best, *order[64];
+	bool strict = !(root_ns_mask & CLONE_NEWNS);
+	struct ns_id *criu_ns = NULL, *ns, *best, *order[64];
 	int nr = 0, i, j, levels[64];
 	struct mount_info *m;
+	bool changed;
 
-	criu_ns = criu_mnt_ns();
-	if (!criu_ns) {
-		pr_err("No mount namespace of criu\n");
-		return -1;
+	if (strict) {
+		criu_ns = criu_mnt_ns();
+		if (!criu_ns) {
+			pr_err("No mount namespace of criu\n");
+			return -1;
+		}
 	}
 
 	for (ns = ns_ids; ns != NULL; ns = ns->next) {
@@ -224,7 +269,7 @@ static int collect_copied_mnt_namespaces(void)
 		if (ns->nd != &mnt_ns_desc || ns->type == NS_CRIU)
 			continue;
 		if (nr == ARRAY_SIZE(order)) {
-			pr_err("Too many nested mount namespaces\n");
+			pr_err("Too many mount namespaces\n");
 			return -1;
 		}
 		level = owner_level(ns);
@@ -241,12 +286,18 @@ static int collect_copied_mnt_namespaces(void)
 	}
 
 	for (i = 0; i < nr; i++) {
-		int n, best_n;
+		int n, best_n = -1;
 
 		ns = order[i];
-		best = criu_ns;
-		best_n = mark_copies_tree(ns->mnt.mntinfo_tree, criu_ns);
-		unmark_copies(ns);
+		if (strict ? ns->type != NS_OTHER : (ns->type != NS_OTHER || levels[i] == 0))
+			continue;
+
+		best = NULL;
+		if (criu_ns) {
+			best = criu_ns;
+			best_n = mark_copies_tree(ns->mnt.mntinfo_tree, criu_ns);
+			unmark_copies(ns);
+		}
 		for (j = 0; j < i; j++) {
 			n = mark_copies_tree(ns->mnt.mntinfo_tree, order[j]);
 			unmark_copies(ns);
@@ -255,39 +306,52 @@ static int collect_copied_mnt_namespaces(void)
 				best_n = n;
 			}
 		}
+		if (!best)
+			continue;
 
 		mark_copies_tree(ns->mnt.mntinfo_tree, best);
 		for (m = mntinfo; m != NULL; m = m->next)
 			m->copy_used = false;
+
 		ns->mnt.base = best;
-
-		if (!ns->mnt.mntinfo_tree->copied_from) {
-			pr_err("The root of mount namespace %u is not a copy of a mount of another one, "
-			       "pivot_root() in a copied mount namespace is not supported\n",
-			       ns->id);
-			return -1;
-		}
-
+		ns->mnt.copy = true;
 		pr_info("Mount namespace %u is a copy of mount namespace %u with %d copied mounts\n", ns->id,
 			best->id, best_n);
 	}
 
-	for (i = 0; i < nr; i++)
-		for (m = mntinfo; m != NULL; m = m->next)
-			if (m->nsid == order[i] && !m->copied && check_own_mount(m))
+	/* The own mounts, once every namespace has its copies; a fallback changes the others */
+	for (changed = true; changed;) {
+		changed = false;
+		for (i = 0; i < nr; i++) {
+			ns = order[i];
+			if (!ns->mnt.copy || !check_copy(ns, strict))
+				continue;
+			if (strict)
 				return -1;
+			unmark_copies(ns);
+			ns->mnt.copy = false;
+			changed = true;
+			pr_info("Mount namespace %u is restored as a new one, its mounts are not locked\n", ns->id);
+		}
+	}
 
-	copy_mode = true;
+	for (i = 0; i < nr; i++)
+		if (order[i]->mnt.copy)
+			copy_mode = true;
+
 	return 0;
 }
 
-/* Called by collect_mnt_namespaces() on dump */
+/*
+ * Called by collect_mnt_namespaces() on dump. *done is set if the root task
+ * is in the mount namespace of criu: the mounts of criu are not validated.
+ */
 int collect_mnt_ns_copies(bool *done)
 {
 	struct ns_id *ns;
 
 	*done = false;
-	if (!opts.nested_pidns || (root_ns_mask & CLONE_NEWNS))
+	if (!opts.nested_pidns)
 		return 0;
 
 	for (ns = ns_ids; ns != NULL; ns = ns->next)
@@ -296,14 +360,14 @@ int collect_mnt_ns_copies(bool *done)
 	if (!ns)
 		return 0;
 
-	*done = true;
+	*done = !(root_ns_mask & CLONE_NEWNS);
 	return collect_copied_mnt_namespaces();
 }
 
 /* The fields of a copied mount namespace in the mount image */
 void dump_mnt_copy_fields(struct mount_info *pm, struct MntEntry *me)
 {
-	if (!copy_mode)
+	if (!pm->nsid->mnt.copy)
 		return;
 
 	if (pm->copied) {
@@ -624,6 +688,8 @@ static int new_own_mount(struct mount_info *d)
 	return arg.mfd;
 }
 
+static int restore_own_tmpfs(struct mount_info *d);
+
 static int mount_own(struct mount_info *d)
 {
 	char path[PATH_MAX];
@@ -666,17 +732,110 @@ static int mount_own(struct mount_info *d)
 	if (open_mnt_path(d))
 		return -1;
 
-	/* The restore callbacks of file systems work on the plain mountpoint */
-	if (!bind && d->fstype->restore) {
-		xfree(d->plain_mountpoint);
-		d->plain_mountpoint = xstrdup(path);
-		if (!d->plain_mountpoint || d->fstype->restore(d))
-			return -1;
-	}
+	if (!bind && d->fstype->code == FSTYPE__TMPFS && restore_own_tmpfs(d))
+		return -1;
 
 	pr_info("Mounted own %s mount %d on %s%s\n", d->fstype->name, d->mnt_id, d->ns_mountpoint,
 		bind ? " (bind)" : "");
 	return 0;
+}
+
+/* The mount namespace of criu, where tar is */
+static int criu_mntns_id = -1;
+
+/* Called by criu when it reads the images */
+int rst_pin_criu_mnt_ns(void)
+{
+	int fd;
+
+	if (criu_mntns_id >= 0)
+		return 0;
+
+	fd = open_proc(PROC_SELF, "ns/mnt");
+	if (fd < 0)
+		return -1;
+	criu_mntns_id = fdstore_add(fd);
+	close(fd);
+
+	return criu_mntns_id < 0 ? -1 : 0;
+}
+
+/*
+ * The content of a new own tmpfs: tar runs in the mount namespace of criu,
+ * as the caller may be in one without it, in the tmpfs, as root of the
+ * owner of the tmpfs if it is a nested user namespace (see tmpfs_dump()).
+ */
+static int restore_own_tmpfs(struct mount_info *d)
+{
+	struct ns_id *userns = NULL;
+	sigset_t blockmask, oldmask;
+	int status, ret = -1;
+	struct cr_img *img;
+	pid_t pid;
+
+	img = open_image(CR_FD_TMPFS_DEV, O_RSTR, d->s_dev);
+	if (img && empty_image(img)) {
+		close_image(img);
+		img = open_image(CR_FD_TMPFS_IMG, O_RSTR, d->mnt_id);
+	}
+	if (!img)
+		return -1;
+	if (empty_image(img)) {
+		pr_err("No content for tmpfs %d\n", d->mnt_id);
+		close_image(img);
+		return -1;
+	}
+
+	if (d->sb_userns_id) {
+		userns = lookup_ns_by_id(d->sb_userns_id, &user_ns_desc);
+		if (!userns || !userns->user.parent) {
+			pr_err("No nested user namespace %u for tmpfs %d\n", d->sb_userns_id, d->mnt_id);
+			close_image(img);
+			return -1;
+		}
+	}
+
+	sigemptyset(&blockmask);
+	sigaddset(&blockmask, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &blockmask, &oldmask);
+
+	pid = fork();
+	if (pid < 0) {
+		pr_perror("Can't fork");
+		goto out;
+	}
+	if (pid == 0) {
+		int fd, log = log_get_fd();
+
+		sigprocmask(SIG_SETMASK, &oldmask, NULL);
+		fd = fdstore_get(criu_mntns_id);
+		if (fd < 0 || setns(fd, CLONE_NEWNS) || fchdir(d->rst_fd)) {
+			pr_perror("Can't go to tmpfs %d", d->mnt_id);
+			_exit(1);
+		}
+		if (userns) {
+			fd = fdstore_get(userns->user.nsfd_id);
+			if (fd < 0 || setns(fd, CLONE_NEWUSER) || setgid(0) || setuid(0)) {
+				pr_perror("Can't become root of user namespace %u", userns->id);
+				_exit(1);
+			}
+		}
+		if (dup2(img_raw_fd(img), STDIN_FILENO) < 0 || dup2(log, STDOUT_FILENO) < 0 ||
+		    dup2(log, STDERR_FILENO) < 0)
+			_exit(1);
+		execlp("tar", "tar", "--extract", "--gzip", "--no-unquote", "--no-wildcards",
+		       "--preserve-permissions", "--directory", ".", NULL);
+		_exit(1);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+		pr_err("Can't restore the content of tmpfs %d: %d\n", d->mnt_id, status);
+	else
+		ret = 0;
+out:
+	sigprocmask(SIG_SETMASK, &oldmask, NULL);
+	close_image(img);
+	return ret;
 }
 
 /* Step 3: the own mounts, parents and bind sources first */
@@ -685,13 +844,13 @@ static int mount_own_mounts(struct ns_id *ns)
 	struct mount_info *d;
 	bool progress = true, left = true;
 
-	for (d = mntinfo; d != NULL; d = d->next)
+	for (d = mnt_list(); d != NULL; d = d->next)
 		if (d->nsid == ns && d->copied && open_mnt_path(d))
 			return -1;
 
 	while (left && progress) {
 		left = progress = false;
-		for (d = mntinfo; d != NULL; d = d->next) {
+		for (d = mnt_list(); d != NULL; d = d->next) {
 			struct mount_info *src;
 
 			if (d->nsid != ns || d->rst_fd >= 0)
@@ -720,7 +879,7 @@ static int set_propagation(struct ns_id *ns)
 {
 	struct mount_info *d, *p;
 
-	for (d = mntinfo; d != NULL; d = d->next) {
+	for (d = mnt_list(); d != NULL; d = d->next) {
 		char path[PATH_MAX];
 
 		if (d->nsid != ns)
@@ -748,7 +907,7 @@ static int set_propagation(struct ns_id *ns)
 		}
 
 		/* A peer of a mount of the namespace restored before */
-		for (p = mntinfo; p != d; p = p->next)
+		for (p = mnt_list(); p != d; p = p->next)
 			if (p->nsid == ns && p->shared_id == d->shared_id)
 				break;
 		if (p != d) {
@@ -779,12 +938,9 @@ static int get_base_fd(struct ns_id *ns, struct ns_id **base)
 	if (id == 0) {
 		*base = lookup_ns_by_id(root_item->ids->mnt_ns_id, &mnt_ns_desc);
 	} else {
+		/* A copied one, or one of mount-v2 */
 		*base = lookup_ns_by_id(id, &mnt_ns_desc);
-		if (*base && !(*base)->mnt.copy) {
-			pr_err("The base %u of mount namespace %u is not a copied one\n", id, ns->id);
-			return -1;
-		}
-		if (*base && build_copied_mnt_ns(*base))
+		if (*base && (*base)->mnt.copy && build_copied_mnt_ns(*base))
 			return -1;
 	}
 	if (!*base) {
@@ -838,7 +994,7 @@ static int build_copied_mnt_ns(struct ns_id *ns)
 		goto out;
 
 	/* 3. The own mounts and the propagation */
-	for (d = mntinfo; d != NULL; d = d->next)
+	for (d = mnt_list(); d != NULL; d = d->next)
 		if (d->nsid == ns)
 			d->rst_fd = -1;
 	if (mount_own_mounts(ns) || set_propagation(ns))
@@ -857,7 +1013,7 @@ static int build_copied_mnt_ns(struct ns_id *ns)
 	pr_info("Built the copied mount namespace %u from %u\n", ns->id, base->id);
 	ret = 0;
 out:
-	for (d = mntinfo; d != NULL; d = d->next)
+	for (d = mnt_list(); d != NULL; d = d->next)
 		if (d->nsid == ns)
 			close_safe(&d->rst_fd);
 	close_safe(&ifd);
@@ -878,7 +1034,7 @@ int rst_get_copied_mnt_ns(struct ns_id *ns)
 {
 	int ret;
 
-	if (!copy_mode || !ns->mnt.copy || futex_get(&ns->mnt.built))
+	if (!copy_mode || opts.mode != CR_RESTORE || !ns->mnt.copy || futex_get(&ns->mnt.built))
 		return 0;
 
 	lock_last_pid();
@@ -894,7 +1050,7 @@ int prepare_copied_mnt_ns(void)
 	struct ns_id *root;
 	int fd;
 
-	if (!copy_mode)
+	if (!copy_mode || (root_ns_mask & CLONE_NEWNS))
 		return 0;
 
 	/* The base of copied ones, and tasks come back to it */
@@ -925,7 +1081,7 @@ int restore_task_copied_mnt_ns(struct pstree_item *item)
 	struct ns_id *ns;
 	int fd, ret;
 
-	if (!copy_mode || !item->ids || !item->ids->has_mnt_ns_id)
+	if (!copy_mode || (root_ns_mask & CLONE_NEWNS) || !item->ids || !item->ids->has_mnt_ns_id)
 		return 0;
 
 	ns = lookup_ns_by_id(item->ids->mnt_ns_id, &mnt_ns_desc);
