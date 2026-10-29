@@ -192,9 +192,17 @@ static int lsm_set_label(char *label, char *type, int procfd)
 
 	pr_info("restoring lsm profile (%s) %s\n", type, label);
 
-	std_sprintf(path, "self/task/%ld/attr/%s", sys_gettid(), type);
-
+	/*
+	 * thread-self, not self/task/<tid>: in a pid namespace nested below
+	 * the one of the proc of criu (--nested-pidns), the tid of the thread
+	 * is another one there. self/task/<tid> is for kernels before 3.17.
+	 */
+	std_sprintf(path, "thread-self/attr/%s", type);
 	lsmfd = sys_openat(procfd, path, O_WRONLY, 0);
+	if (lsmfd == -ENOENT) {
+		std_sprintf(path, "self/task/%ld/attr/%s", sys_gettid(), type);
+		lsmfd = sys_openat(procfd, path, O_WRONLY, 0);
+	}
 	if (lsmfd < 0) {
 		pr_err("failed openat %d\n", lsmfd);
 		return -1;
