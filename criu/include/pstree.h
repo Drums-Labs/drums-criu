@@ -70,6 +70,19 @@ struct dmp_info {
 	 * entry means there was no LSM profile for this thread.
 	 */
 	struct thread_lsm **thread_lsms;
+
+	/*
+	 * The ids of the task at every pid namespace level, outermost first,
+	 * as /proc of CRIU shows them: nr_ns_levels ids in ns_pid, ns_pgid
+	 * and ns_sid (these two are NULL if the kernel doesn't show them),
+	 * and nr_threads * nr_ns_levels ids in thread_ns_pid. No levels
+	 * means the kernel doesn't show NSpid.
+	 */
+	int nr_ns_levels;
+	pid_t *ns_pid;
+	pid_t *ns_pgid;
+	pid_t *ns_sid;
+	pid_t *thread_ns_pid;
 };
 
 static inline struct dmp_info *dmpi(const struct pstree_item *i)

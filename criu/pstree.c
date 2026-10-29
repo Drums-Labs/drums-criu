@@ -199,6 +199,10 @@ static void free_dmp_info(struct pstree_item *item)
 
 	xfree(dinfo->thread_ctls);
 	xfree(dinfo->thread_sp);
+	xfree(dinfo->ns_pid);
+	xfree(dinfo->ns_pgid);
+	xfree(dinfo->ns_sid);
+	xfree(dinfo->thread_ns_pid);
 }
 
 void free_pstree(struct pstree_item *root_item)

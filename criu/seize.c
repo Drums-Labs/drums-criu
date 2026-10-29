@@ -681,6 +681,49 @@ static inline bool child_collected(struct pstree_item *i, pid_t pid)
 }
 
 static int collect_task(struct pstree_item *item);
+static void log_ns_ids(const char *what, pid_t pid, const pid_t *ids, int nr)
+{
+	char buf[MAX_PID_NS_LEVELS * 12];
+	int i, off = 0;
+
+	buf[0] = '\0';
+	for (i = 0; i < nr; i++)
+		off += snprintf(buf + off, sizeof(buf) - off, " %d", ids[i]);
+
+	pr_info("\t%s %d: %d pid namespace level(s):%s\n", what, pid, nr, buf);
+}
+
+/* Keep the ids of a seized task at every pid namespace level */
+static int store_task_ns_ids(struct pstree_item *item, struct proc_status_creds *cr)
+{
+	struct dmp_info *di = dmpi(item);
+	int nr = cr->nr_ns_pid;
+	size_t size = nr * sizeof(pid_t);
+
+	if (!nr)
+		return 0;
+
+	di->nr_ns_levels = nr;
+	di->ns_pid = xmemdup(cr->ns_pid, size);
+	if (!di->ns_pid)
+		return -1;
+
+	if (cr->nr_ns_pgid == nr) {
+		di->ns_pgid = xmemdup(cr->ns_pgid, size);
+		if (!di->ns_pgid)
+			return -1;
+	}
+
+	if (cr->nr_ns_sid == nr) {
+		di->ns_sid = xmemdup(cr->ns_sid, size);
+		if (!di->ns_sid)
+			return -1;
+	}
+
+	log_ns_ids("Task", item->pid->real, di->ns_pid, nr);
+	return 0;
+}
+
 static int collect_children(struct pstree_item *item)
 {
 	pid_t *ch;
@@ -755,6 +798,10 @@ static int collect_children(struct pstree_item *item)
 		c->parent = item;
 		c->pid->state = ret;
 		list_add_tail(&c->sibling, &item->children);
+
+		ret = store_task_ns_ids(c, &creds);
+		if (ret < 0)
+			goto free;
 
 		ret = seccomp_collect_entry(pid, creds.s.seccomp_mode);
 		if (ret < 0)
@@ -870,6 +917,8 @@ static inline bool thread_collected(struct pstree_item *i, pid_t tid)
 
 static int collect_threads(struct pstree_item *item)
 {
+	struct dmp_info *di = dmpi(item);
+	size_t levels_size = di->nr_ns_levels * sizeof(pid_t);
 	struct seccomp_entry *task_seccomp_entry;
 	struct pid *threads = NULL;
 	struct pid *tmp = NULL;
@@ -895,10 +944,21 @@ static int collect_threads(struct pstree_item *item)
 
 	item->threads = tmp;
 
+	if (di->nr_ns_levels) {
+		pid_t *ns_tmp;
+
+		ns_tmp = xrealloc(di->thread_ns_pid, nr_threads * levels_size);
+		if (ns_tmp == NULL)
+			goto err;
+		di->thread_ns_pid = ns_tmp;
+	}
+
 	if (item->nr_threads == 0) {
 		item->threads[0].real = item->pid->real;
 		item->nr_threads = 1;
 		item->threads[0].item = NULL;
+		if (di->nr_ns_levels)
+			memcpy(di->thread_ns_pid, di->ns_pid, levels_size);
 	}
 
 	nr_inprogress = 0;
@@ -939,6 +999,16 @@ static int collect_threads(struct pstree_item *item)
 			processes_to_wait--;
 
 		BUG_ON(item->nr_threads + 1 > nr_threads);
+		if (di->nr_ns_levels) {
+			if (t_creds.nr_ns_pid != di->nr_ns_levels) {
+				pr_err("Thread %d has %d pid namespace levels, its task %d has %d\n",
+				       pid, t_creds.nr_ns_pid, item->pid->real, di->nr_ns_levels);
+				goto err;
+			}
+			memcpy(di->thread_ns_pid + item->nr_threads * di->nr_ns_levels,
+			       t_creds.ns_pid, levels_size);
+			log_ns_ids("Thread", pid, t_creds.ns_pid, t_creds.nr_ns_pid);
+		}
 		item->threads[item->nr_threads].real = pid;
 		item->threads[item->nr_threads].ns[0].virt = t_creds.s.vpid;
 		item->threads[item->nr_threads].item = NULL;
@@ -1115,6 +1185,9 @@ int collect_pstree(void)
 
 	pr_info("Seized task %d, state %d\n", pid, ret);
 	root_item->pid->state = ret;
+
+	if (store_task_ns_ids(root_item, &creds))
+		goto err;
 
 	ret = seccomp_collect_entry(pid, creds.s.seccomp_mode);
 	if (ret < 0)
