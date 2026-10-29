@@ -391,17 +391,24 @@ mount -t cgroup -o devices,freezer none devices,freezer
     of the root task. The init (pid 1) of every nested pid namespace must
     be in the dumped tree and must have been created by a task of the
     parent pid namespace. On *restore*, the nested pid namespaces are
-    created again and every task gets the same pid at every level. All
-    nested pid namespaces must be owned by the user namespace of the root
-    task. A task may create its children in another pid namespace than
-    its own (after *unshare*(CLONE_NEWPID) or *setns*(2)); that namespace
-    is kept too, even if it has no init yet. Without this option, *dump*
-    refuses nested pid namespaces. With this option, *dump* also writes a
-    userns image for every user namespace of the tree, the one of the
-    root task and those nested below it, with its parent, owner, uid and
-    gid maps, setgroups setting and the namespaces of the tree it owns.
-    Nested user namespaces are still refused after that, because
-    *restore* can't create them yet.
+    created again and every task gets the same pid at every level. A
+    task may create its children in another pid namespace than its own
+    (after *unshare*(CLONE_NEWPID) or *setns*(2)); that namespace is kept
+    too, even if it has no init yet. Without this option, *dump* refuses
+    nested pid namespaces.
++
+With this option, user namespaces nested below the one of the root task
+are dumped too. *dump* writes a userns image for every user namespace of
+the tree, with its parent, owner uid, uid and gid maps, setgroups setting
+and the namespaces of the tree it owns. On *restore*, they are created
+again with the same owner uid, maps and setgroups setting; the owner gid
+is not known and is not kept. The pid namespaces they own and their net
+namespaces are created in them. A nested user namespace may own pid and
+net namespaces only; a net namespace owned by one is restored with its
+links, addresses, routes and firewall rules, but sockets in it can't be
+dumped if the root task is in the net namespace of criu. Restoring the
+threads of a task in a nested user namespace uses ns_last_pid of the pid
+namespaces it has no capabilities in.
 
 *-c, --compress*::
     Enable LZ4 compression of memory pages during *dump*.

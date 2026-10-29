@@ -2304,6 +2304,8 @@ bool has_nested_net_ns(void)
 	return false;
 }
 
+static struct userns_node *lookup_userns_node(unsigned int kid);
+
 int collect_nested_pid_namespaces(void)
 {
 	int root_levels = dmpi(root_item)->nr_ns_levels;
@@ -2386,8 +2388,9 @@ int collect_nested_pid_namespaces(void)
 			if (get_pid_ns_parent(pid, &parent_kid, &owner_kid))
 				return -1;
 
-			if (owner_kid != root_userns->kid) {
-				pr_err("The pid namespace of %d is owned by another user namespace\n", pid);
+			/* collect_user_ns_tree() found the owners of the namespaces of the tree */
+			if (owner_kid != root_userns->kid && !lookup_userns_node(owner_kid)) {
+				pr_err("The pid namespace of %d is owned by a user namespace out of the tree\n", pid);
 				return -1;
 			}
 
@@ -2863,9 +2866,8 @@ static int show_userns_node(struct userns_node *n)
  * With --nested-pidns, collect the tree of user namespaces and write a
  * userns image for every one. The image of the user namespace of the
  * root task, when it is not the one of criu, is written later by
- * dump_user_ns() as before, with the fields of the tree added. Restore
- * can't create nested user namespaces yet, so dump refuses them after
- * the images are written. Run after collect_pstree_ids().
+ * dump_user_ns() as before, with the fields of the tree added. Run after
+ * collect_pstree_ids().
  */
 int collect_user_ns_tree(void)
 {
@@ -3007,10 +3009,8 @@ int collect_user_ns_tree(void)
 	}
 
 	ret = 0;
-	if (nested) {
-		pr_err("Can't dump %d nested user namespaces, restore can't create them yet\n", nested);
-		ret = -1;
-	}
+	if (nested)
+		pr_info("Dumped %d nested user namespaces\n", nested);
 out:
 	munmap(info, sizeof(*info));
 	for (n = userns_tree; n != NULL; n = n->next)
