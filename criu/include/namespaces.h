@@ -9,6 +9,7 @@
 #include "common/lock.h"
 #include "images/netdev.pb-c.h"
 #include "images/userns.pb-c.h"
+#include "images/creds.pb-c.h"
 
 #ifndef CLONE_NEWNS
 #define CLONE_NEWNS 0x00020000
@@ -206,6 +207,8 @@ extern bool rst_has_nested_userns(void);
 extern bool rst_init_of_userns_pidns(struct pstree_item *item);
 extern int prepare_userns_tree(bool before_root);
 extern int enter_pid_ns_in_userns(struct ns_id *ns);
+extern int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce);
+extern int restore_task_userns(struct pstree_item *item);
 extern int collect_mnt_namespaces(bool for_dump);
 extern int dump_mnt_namespaces(void);
 extern int dump_namespaces(struct pstree_item *item, unsigned int ns_flags);

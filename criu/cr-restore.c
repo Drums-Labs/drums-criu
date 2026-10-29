@@ -733,6 +733,10 @@ static int restore_one_alive_task(int pid, CoreEntry *core)
 	if (arch_shstk_prepare(current, core, ta))
 		return -1;
 
+	/* Before the task enters its user namespace, see sigreturn_restore() */
+	if (restore_task_userns_groups(current, core->thread_core ? core->thread_core->creds : NULL))
+		return -1;
+
 	return sigreturn_restore(pid, ta, args_len, core);
 }
 
@@ -3872,6 +3876,15 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 	 */
 
 	if (restore_fs(current))
+		goto err;
+
+	/*
+	 * The task forked its children and restored its files, memory, net
+	 * namespace, root and cwd with the capabilities of the user namespace
+	 * of the root task. Now it enters its own, before the restorer
+	 * creates its threads and restores its credentials.
+	 */
+	if (restore_task_userns(current))
 		goto err;
 
 	sfds_protected = false;

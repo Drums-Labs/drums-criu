@@ -41,6 +41,7 @@
 #include "util.h"
 #include "images/ns.pb-c.h"
 #include "images/userns.pb-c.h"
+#include "images/creds.pb-c.h"
 #include "images/pidns.pb-c.h"
 
 static struct ns_desc *ns_desc_array[] = {
@@ -3036,6 +3037,20 @@ static struct ns_id *rst_top_userns(void)
 	return lookup_ns_by_id(root_item->ids->user_ns_id, &user_ns_desc);
 }
 
+static struct ns_id *rst_task_userns(struct pstree_item *item)
+{
+	struct ns_id *ns;
+
+	if (!userns_tree_images || !item->ids)
+		return NULL;
+
+	ns = lookup_ns_by_id(item->ids->user_ns_id, &user_ns_desc);
+	if (!ns || !ns->user.parent)
+		return NULL;
+
+	return ns;
+}
+
 /*
  * The task is the init of a pid namespace owned by a nested user namespace,
  * and its parent forks it there with setns() (not as the init of a pid
@@ -3637,5 +3652,109 @@ int enter_pid_ns_in_userns(struct ns_id *ns)
 	close(fd);
 
 	pr_info("Created pid namespace %u in user namespace %u\n", ns->id, ns->user_ns->id);
+	return ret;
+}
+
+/* @gid of @ns as seen from the user namespace of the root task */
+static int top_userns_gid(struct ns_id *ns, gid_t gid, gid_t *ret)
+{
+	for (; ns->user.parent; ns = ns->user.parent) {
+		UsernsEntry *e = ns->user.e;
+		size_t i;
+
+		for (i = 0; i < e->n_gid_map; i++) {
+			UidGidExtent *x = e->gid_map[i];
+
+			if (gid >= x->first && gid - x->first < x->count) {
+				gid = x->lower_first + (gid - x->first);
+				break;
+			}
+		}
+		if (i == e->n_gid_map)
+			return -1;
+	}
+
+	*ret = gid;
+	return 0;
+}
+
+/*
+ * Set the groups of a task before it enters its nested user namespace, where
+ * the restorer can't: in a user namespace with setgroups denied (or below
+ * one), and for a task without groups (the restorer does not set an empty
+ * list). They are set as seen from the user namespace of the root task, if
+ * all of them are mapped there. The image has the overflow gid for a group
+ * that is not mapped in the user namespace of the task, it is taken as is.
+ */
+static int restore_userns_groups(struct ns_id *userns, CredsEntry *ce)
+{
+	struct ns_id *ns;
+	gid_t *groups;
+	size_t i;
+	int ret;
+
+	if (!ce)
+		return 0;
+
+	for (ns = userns; ns->user.parent; ns = ns->user.parent)
+		if (!ns->user.e->setgroups_allowed)
+			break;
+	if (!ns->user.parent && ce->n_groups)
+		return 0;
+
+	groups = xmalloc(sizeof(*groups) * (ce->n_groups ?: 1));
+	if (!groups)
+		return -1;
+
+	for (i = 0; i < ce->n_groups; i++) {
+		if (top_userns_gid(userns, ce->groups[i], &groups[i])) {
+			pr_warn("Group %u of user namespace %u is not mapped, the groups are not set\n", ce->groups[i],
+				userns->id);
+			xfree(groups);
+			return 0;
+		}
+	}
+
+	ret = setgroups(ce->n_groups, groups);
+	if (ret)
+		pr_perror("Can't set the groups before entering user namespace %u", userns->id);
+	xfree(groups);
+
+	return ret;
+}
+
+/* Called by a task in a nested user namespace before it enters it */
+int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce)
+{
+	struct ns_id *ns;
+
+	ns = rst_task_userns(item);
+	if (!ns)
+		return 0;
+
+	return restore_userns_groups(ns, ce);
+}
+
+/* Called at the end of the restore of a task in criu, before the restorer */
+int restore_task_userns(struct pstree_item *item)
+{
+	struct ns_id *ns;
+	int fd, ret;
+
+	ns = rst_task_userns(item);
+	if (!ns)
+		return 0;
+
+	fd = fdstore_get(ns->user.nsfd_id);
+	if (fd < 0)
+		return -1;
+
+	ret = setns(fd, CLONE_NEWUSER);
+	if (ret)
+		pr_perror("Can't enter user namespace %u", ns->id);
+	else
+		pr_info("Entered user namespace %u\n", ns->id);
+	close(fd);
+
 	return ret;
 }

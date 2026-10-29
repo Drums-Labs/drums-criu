@@ -1510,9 +1510,13 @@ static int prepare_pstree_kobj_ids(void)
 		if (rst_own_pid(item) != INIT_PID)
 			rsti(item)->clone_flags &= ~CLONE_NEWPID;
 
-		/* The parent enters the pid namespace before the fork */
-		if (parent && rst_init_of_userns_pidns(item))
-			rsti(item)->clone_flags &= ~CLONE_NEWPID;
+		if (parent && rst_has_nested_userns()) {
+			/* The task enters its user namespace at the end of its restore */
+			rsti(item)->clone_flags &= ~CLONE_NEWUSER;
+			/* The parent enters the pid namespace before the fork */
+			if (rst_init_of_userns_pidns(item))
+				rsti(item)->clone_flags &= ~CLONE_NEWPID;
+		}
 
 		cflags &= CLONE_ALLNS;
 
@@ -1532,7 +1536,8 @@ static int prepare_pstree_kobj_ids(void)
 		if (item == root_item) {
 			pr_info("Will restore in %lx namespaces\n", cflags);
 			root_ns_mask = cflags;
-		} else if (cflags & ~((root_ns_mask & CLONE_SUBNS) | (rst_pidns_level(item) ? CLONE_NEWPID : 0))) {
+		} else if (cflags & ~((root_ns_mask & CLONE_SUBNS) | (rst_pidns_level(item) ? CLONE_NEWPID : 0) |
+				      (rst_has_nested_userns() ? CLONE_NEWUSER : 0))) {
 			/*
 			 * Namespaces from CLONE_SUBNS can be nested, but in
 			 * this case nobody can't share external namespaces of
