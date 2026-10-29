@@ -3118,8 +3118,10 @@ out:
  *
  * The images have no gid for the owner, the kernel shows it nowhere. The
  * helper has gid 0 of the parent user namespace if that is mapped there, else
- * the gid of criu. The kernel checks only the owner uid (for the capabilities
- * of the parent in the namespace and for the maps of an unprivileged owner).
+ * a gid the parent maps (see helper_gid()); the kernel refuses to create a
+ * user namespace for a creator whose egid has no mapping in the parent. Else
+ * it checks only the owner uid (for the capabilities of the parent in the
+ * namespace and for the maps of an unprivileged owner).
  *
  * The tasks are all forked in the user namespace of the root task: clone3()
  * with set_tid needs CAP_SYS_ADMIN over the owner of every pid namespace level
@@ -3451,6 +3453,26 @@ static int check_ns_parent(int fd, int parent_fd)
 }
 
 /*
+ * A gid mapped in the parent of @ns, for the helper that creates @ns when
+ * gid 0 is not mapped there (e.g. Chrome maps only its own uid and gid,
+ * "1000 1000 1"): the gid equal to the owner uid if the parent maps it,
+ * else the first gid the parent maps. -1 if the parent has no gid map.
+ */
+static gid_t helper_gid(struct ns_id *ns)
+{
+	UsernsEntry *pe = ns->user.parent ? ns->user.parent->user.e : NULL;
+	size_t i;
+
+	if (!pe || !pe->n_gid_map)
+		return (gid_t)-1;
+	for (i = 0; i < pe->n_gid_map; i++)
+		if (ns->user.e->owner_uid >= pe->gid_map[i]->first &&
+		    ns->user.e->owner_uid - pe->gid_map[i]->first < pe->gid_map[i]->count)
+			return ns->user.e->owner_uid;
+	return pe->gid_map[0]->first;
+}
+
+/*
  * Create the user namespace @ns from a helper in its parent, the user
  * namespace of @parent_fd (or the one of criu if it is -1). Returns its fd.
  */
@@ -3501,9 +3523,13 @@ static int create_nested_userns(struct ns_id *ns, int parent_fd)
 			_exit(1);
 		}
 		/* There is no owner gid in the images, see above */
-		if (setresgid(0, 0, 0) && errno != EINVAL) {
-			pr_perror("Can't set the gids");
-			_exit(1);
+		if (setresgid(0, 0, 0)) {
+			gid_t gid = helper_gid(ns);
+
+			if (errno != EINVAL || (gid != (gid_t)-1 && setresgid(gid, gid, gid))) {
+				pr_perror("Can't set the gids");
+				_exit(1);
+			}
 		}
 		if (setresuid(e->owner_uid, e->owner_uid, e->owner_uid)) {
 			pr_perror("Can't set the uids to the owner %u of user namespace %u", e->owner_uid, ns->id);
