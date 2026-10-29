@@ -14,6 +14,7 @@
 #include <sys/vfs.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 
 #include <sched.h>
 #include <sys/resource.h>
@@ -948,6 +949,134 @@ err:
 	return ret;
 }
 
+#define ZOMBIE_MAX_GROUPS 65536
+
+struct zombie_creds {
+	struct proc_status_creds cr;
+	int n_groups;
+	gid_t groups[ZOMBIE_MAX_GROUPS];
+};
+
+/* The Groups line of /proc/<pid>/status */
+static int parse_zombie_groups(pid_t pid, struct zombie_creds *zc)
+{
+	char *line = NULL, *p, *end;
+	size_t size = 0;
+	int ret = -1;
+	FILE *f;
+
+	f = fopen_proc(pid, "status");
+	if (!f)
+		return -1;
+
+	while (getline(&line, &size, f) > 0) {
+		if (strncmp(line, "Groups:", 7))
+			continue;
+
+		zc->n_groups = 0;
+		for (p = line + 7;; p = end) {
+			unsigned long gid = strtoul(p, &end, 10);
+
+			if (end == p)
+				break;
+			if (zc->n_groups == ZOMBIE_MAX_GROUPS)
+				goto out;
+			zc->groups[zc->n_groups++] = gid;
+		}
+		ret = 0;
+		break;
+	}
+out:
+	free(line);
+	fclose(f);
+	return ret;
+}
+
+/*
+ * With --nested-pidns, keep the user namespace and the credentials of a
+ * zombie: a zombie of a nested user namespace has the uids of its tasks,
+ * not the ones of criu. A child of criu in the user namespace of the root
+ * task reads them from /proc, so they are as seen from there, where
+ * restore forks the zombie. Its user namespace may have no maps.
+ */
+static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
+{
+	struct zombie_creds *zc;
+	int fd, status, ret = -1;
+	CredsEntry *ce;
+	pid_t pid;
+
+	zc = mmap(NULL, sizeof(*zc), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (zc == MAP_FAILED) {
+		pr_perror("Can't map a buffer");
+		return -1;
+	}
+
+	/* /proc may be the one of the pid namespace of the root task, see dump_zombies() */
+	fd = open_proc(vpid(root_item), "ns/user");
+	if (fd < 0)
+		goto out;
+
+	pid = fork();
+	if (pid < 0) {
+		pr_perror("Can't fork");
+		close(fd);
+		goto out;
+	}
+	if (pid == 0) {
+		/* EINVAL: it is the user namespace of criu */
+		if (setns(fd, CLONE_NEWUSER) && errno != EINVAL) {
+			pr_perror("Can't enter the user namespace of the root task");
+			_exit(1);
+		}
+		if (parse_pid_status(vpid(item), &zc->cr.s, NULL) || parse_zombie_groups(vpid(item), zc))
+			_exit(1);
+		_exit(0);
+	}
+	close(fd);
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
+		pr_err("Can't read the credentials of zombie %d\n", vpid(item));
+		goto out;
+	}
+
+	ce = xmalloc(sizeof(*ce) + (4 * CR_CAP_SIZE + zc->n_groups) * sizeof(uint32_t));
+	if (!ce)
+		goto out;
+	creds_entry__init(ce);
+
+	ce->uid = zc->cr.uids[0];
+	ce->euid = zc->cr.uids[1];
+	ce->suid = zc->cr.uids[2];
+	ce->fsuid = zc->cr.uids[3];
+	ce->gid = zc->cr.gids[0];
+	ce->egid = zc->cr.gids[1];
+	ce->sgid = zc->cr.gids[2];
+	ce->fsgid = zc->cr.gids[3];
+
+	BUILD_BUG_ON(PROC_CAP_SIZE != CR_CAP_SIZE);
+	ce->n_cap_inh = ce->n_cap_prm = ce->n_cap_eff = ce->n_cap_bnd = CR_CAP_SIZE;
+	ce->cap_inh = (uint32_t *)(ce + 1);
+	ce->cap_prm = ce->cap_inh + CR_CAP_SIZE;
+	ce->cap_eff = ce->cap_prm + CR_CAP_SIZE;
+	ce->cap_bnd = ce->cap_eff + CR_CAP_SIZE;
+	memcpy(ce->cap_inh, zc->cr.cap_inh, sizeof(zc->cr.cap_inh));
+	memcpy(ce->cap_prm, zc->cr.cap_prm, sizeof(zc->cr.cap_prm));
+	memcpy(ce->cap_eff, zc->cr.cap_eff, sizeof(zc->cr.cap_eff));
+	memcpy(ce->cap_bnd, zc->cr.cap_bnd, sizeof(zc->cr.cap_bnd));
+
+	ce->n_groups = zc->n_groups;
+	ce->groups = ce->cap_bnd + CR_CAP_SIZE;
+	memcpy(ce->groups, zc->groups, zc->n_groups * sizeof(uint32_t));
+
+	tc->zombie_creds = ce;
+	tc->has_zombie_user_ns_id = true;
+	tc->zombie_user_ns_id = dmpi(item)->zombie_userns_id;
+	ret = 0;
+out:
+	munmap(zc, sizeof(*zc));
+	return ret;
+}
+
 static int dump_one_zombie(const struct pstree_item *item, const struct proc_pid_stat *pps)
 {
 	CoreEntry *core;
@@ -962,6 +1091,9 @@ static int dump_one_zombie(const struct pstree_item *item, const struct proc_pid
 	core->tc->task_state = TASK_DEAD;
 	core->tc->exit_code = pps->exit_code;
 
+	if (opts.nested_pidns && dump_zombie_creds(item, core->tc))
+		goto err;
+
 	img = open_image(CR_FD_CORE, O_DUMP, vpid(item));
 	if (!img)
 		goto err;
@@ -969,6 +1101,7 @@ static int dump_one_zombie(const struct pstree_item *item, const struct proc_pid
 	ret = pb_write_one(img, core, PB_CORE);
 	close_image(img);
 err:
+	xfree(core->tc->zombie_creds);
 	core_entry_free(core);
 	return ret;
 }

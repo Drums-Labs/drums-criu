@@ -2871,6 +2871,7 @@ static int show_userns_node(struct userns_node *n)
  */
 int collect_user_ns_tree(void)
 {
+	struct pstree_item *item;
 	struct userns_node *top, *n;
 	unsigned int criu_kid;
 	struct userns_info *info;
@@ -2934,6 +2935,28 @@ int collect_user_ns_tree(void)
 		n->pid = ns->ns_pid;
 	}
 
+	/* The user namespaces of zombies, /proc shows them until they are reaped */
+	for_each_pstree_item(item) {
+		if (item->pid->state != TASK_DEAD)
+			continue;
+
+		fd = open_proc(item->pid->real, "ns/user");
+		if (fd < 0)
+			goto out;
+		if (fstat(fd, &st)) {
+			pr_perror("Can't stat the user namespace of zombie %d", item->pid->real);
+			close(fd);
+			goto out;
+		}
+		dmpi(item)->zombie_userns_kid = st.st_ino;
+		if (add_userns_node(fd, &n))
+			goto out;
+		if (!n) {
+			pr_err("Zombie %d is in a user namespace above the one of the root task\n", item->pid->real);
+			goto out;
+		}
+	}
+
 	/* The owners of the other namespaces */
 	for (ns = ns_ids; ns != NULL; ns = ns->next) {
 		int ofd;
@@ -2971,6 +2994,10 @@ int collect_user_ns_tree(void)
 			continue;
 		n->id = ns_next_id++;
 	}
+
+	for_each_pstree_item(item)
+		if (item->pid->state == TASK_DEAD)
+			dmpi(item)->zombie_userns_id = lookup_userns_node(dmpi(item)->zombie_userns_kid)->id;
 
 	for (n = userns_tree; n != NULL; n = n->next) {
 		if (n != top)

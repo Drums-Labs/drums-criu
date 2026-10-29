@@ -83,6 +83,10 @@ struct dmp_info {
 	pid_t *ns_pgid;
 	pid_t *ns_sid;
 	pid_t *thread_ns_pid;
+
+	/* With --nested-pidns, the user namespace of a zombie */
+	unsigned int zombie_userns_kid;
+	unsigned int zombie_userns_id;
 };
 
 static inline struct dmp_info *dmpi(const struct pstree_item *i)

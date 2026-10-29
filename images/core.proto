@@ -67,6 +67,14 @@ message task_core_entry {
 	optional uint32			stop_signo = 21;
 
 	optional uint32			membarrier_registration_mask	= 22 [(criu).hex = true];
+
+	/*
+	 * A zombie dumped with --nested-pidns: its user namespace and its
+	 * credentials as criu sees them in /proc/<pid>/status (secbits is
+	 * not shown there and is 0).
+	 */
+	optional uint32			zombie_user_ns_id	= 23;
+	optional creds_entry		zombie_creds		= 24;
 }
 
 message task_kobj_ids_entry {
