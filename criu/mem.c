@@ -1533,8 +1533,8 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 {
 	struct vm_area_list *vmas = &rsti(t)->vmas;
 	struct list_head *vma_io = &rsti(t)->vma_io;
-	unsigned long nr_tmpl = 0, nr_enq_pages = 0, va = 0;
-	unsigned int k = 0, nr_inplace = 0;
+	unsigned long nr_tmpl = 0, nr_enq_pages = 0, nr_slot_pages = 0, va = 0;
+	unsigned int k = 0, nr_inplace = 0, nr_slots = 0;
 	struct tmpl_task *tt;
 	struct vma_area *vma;
 	struct page_read pr;
@@ -1566,8 +1566,18 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 		if (!vma_area_is_private(vma, kdat.task_size))
 			continue;
 
+		if (k < tt->nr && tt->v[k].slot && tt->v[k].start == vma->e->start && tt->v[k].end == vma->e->end) {
+			void *at = (void *)tt->v[k].addr;
+
+			/* a reserved slot: premap the VMA there exactly as premap_private_vma() does in a normal restore */
+			if (premap_private_vma(t, vma, &at))
+				goto err;
+			nr_slots++;
+			k++;
+			continue;
+		}
 		if (tmpl_vma_eligible(vma->e)) {
-			if (k >= tt->nr || tt->v[k].start != vma->e->start || tt->v[k].end != vma->e->end) {
+			if (k >= tt->nr || tt->v[k].slot || tt->v[k].start != vma->e->start || tt->v[k].end != vma->e->end) {
 				pr_err("Task %d: VMA %#" PRIx64 "-%#" PRIx64 " does not match the template\n", vpid(t),
 				       vma->e->start, vma->e->end);
 				goto err;
@@ -1630,7 +1640,16 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 			if (va < vma->e->start || !vma_area_is_private(vma, kdat.task_size))
 				goto err_addr;
 			len = min_t(unsigned long, (nr - i) * PAGE_SIZE, vma->e->end - va);
-			if (vma_area_is(vma, VMA_PREMMAPED)) {
+			if (vma_area_is(vma, VMA_PREMMAPED) && vma->page_bitmap) {
+				/* a premap slot (premap_private_vma allocated the bitmap): read its pages in */
+				void *dst = (void *)(decode_pointer(vma->premmaped_addr) + (va - vma->e->start));
+
+				if (pr.read_pages(&pr, va, len / PAGE_SIZE, dst, 0) < 0) {
+					ret = -1;
+					break;
+				}
+				nr_slot_pages += len / PAGE_SIZE;
+			} else if (vma_area_is(vma, VMA_PREMMAPED)) {
 				pr.skip_pages(&pr, len);
 				nr_tmpl += len / PAGE_SIZE;
 			} else {
@@ -1651,8 +1670,8 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 	if (ret < 0)
 		return -1;
 
-	pr_info("template: %u VMAs (%lu pages) from the template at %#lx+%#lx, %u in-place VMAs, %lu pages queued\n",
-		k, nr_tmpl, tt->base, tt->len, nr_inplace, nr_enq_pages);
+	pr_info("template: %u VMAs (%lu pages) from the template at %#lx+%#lx, %u premap slots (%lu pages read), %u in-place VMAs, %lu pages queued\n",
+		k - nr_slots, nr_tmpl, tt->base, tt->len, nr_slots, nr_slot_pages, nr_inplace, nr_enq_pages);
 	return 0;
 
 err_addr:

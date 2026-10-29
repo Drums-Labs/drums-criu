@@ -23,6 +23,7 @@ struct tmpl_vma {
 	unsigned long start;
 	unsigned long end;
 	unsigned long addr; /* where the content sits in the template */
+	bool slot;	    /* reserved, not filled: the restore premaps this VMA here (vma_force_premap) */
 };
 
 struct tmpl_task {
@@ -36,6 +37,8 @@ struct tmpl_task {
 extern bool tmpl_child;
 
 extern bool tmpl_vma_eligible(VmaEntry *e);
+extern bool tmpl_vma_slot(VmaEntry *e, VmaEntry *prev);
+extern unsigned long tmpl_slot_len(VmaEntry *e);
 extern struct tmpl_task *tmpl_find(unsigned int id);
 
 struct pstree_item;

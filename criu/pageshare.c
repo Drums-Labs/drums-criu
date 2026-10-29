@@ -74,6 +74,35 @@ bool tmpl_vma_eligible(VmaEntry *e)
 	return true;
 }
 
+/*
+ * A private VMA that is not templated but that a normal restore must premap
+ * (mem.c vma_force_premap: a MAP_GROWSDOWN VMA right above another VMA, whose
+ * guard page can not be restored in place; a shadow stack).  The template
+ * keeps a reserved, unfilled slot for it in the task's region, in VMA order,
+ * so the restore can premap it with premap_private_vma() inside the one
+ * premap area the restorer keeps.
+ */
+bool tmpl_vma_slot(VmaEntry *e, VmaEntry *prev)
+{
+	if (tmpl_vma_eligible(e) || !vma_entry_is(e, VMA_AREA_REGULAR) || e->end > kdat.task_size)
+		return false;
+	if (e->flags & MAP_HUGETLB || e->status & VMA_EXT_PLUGIN)
+		return false;
+	if (e->status & VMA_AREA_SHSTK)
+		return true;
+	return (e->flags & MAP_GROWSDOWN) && vma_entry_is(e, VMA_ANON_PRIVATE) && prev && prev->end == e->start;
+}
+
+/* premap_private_vma() maps one page more below a growsdown VMA when the kernel hides its guard gap */
+unsigned long tmpl_slot_len(VmaEntry *e)
+{
+	unsigned long l = e->end - e->start;
+
+	if (kdat.stack_guard_gap_hidden && (e->flags & MAP_GROWSDOWN))
+		l += PAGE_SIZE;
+	return l;
+}
+
 struct tmpl_task *tmpl_find(unsigned int id)
 {
 	unsigned int i;
@@ -144,7 +173,7 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 	MmEntry *mm = NULL;
 	unsigned long len = 0, at, *addr_of = NULL;
 	size_t i, cur;
-	unsigned int k;
+	unsigned int k, nslots = 0;
 	void *base;
 	int ret;
 
@@ -174,9 +203,12 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 	 * share an anon_vma and merge again at their final addresses, which a
 	 * normal restore does not do).
 	 */
-	for (i = 0; i < mm->n_vmas; i++)
+	for (i = 0; i < mm->n_vmas; i++) {
 		if (tmpl_vma_eligible(mm->vmas[i]))
 			len += mm->vmas[i]->end - mm->vmas[i]->start + PAGE_SIZE;
+		else if (tmpl_vma_slot(mm->vmas[i], i ? mm->vmas[i - 1] : NULL))
+			len += tmpl_slot_len(mm->vmas[i]) + PAGE_SIZE;
+	}
 
 	tmpl_tasks = xrealloc(tmpl_tasks, (tmpl_nr_tasks + 1) * sizeof(*tmpl_tasks));
 	if (!tmpl_tasks)
@@ -208,8 +240,19 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 		int prot = e->prot;
 		void *p;
 
-		if (!tmpl_vma_eligible(e))
+		if (!tmpl_vma_eligible(e)) {
+			if (!tmpl_vma_slot(e, i ? mm->vmas[i - 1] : NULL))
+				continue;
+			/* reserved only (PROT_NONE from the region mmap); filled by the restore itself */
+			t->v[k].start = e->start;
+			t->v[k].end = e->end;
+			t->v[k].addr = at;
+			t->v[k].slot = true;
+			k++;
+			nslots++;
+			at += tmpl_slot_len(e) + PAGE_SIZE;
 			continue;
+		}
 		/* The same protection a premapped VMA gets in premap_private_vma() */
 		if (!(e->prot == PROT_NONE && (e->status & VMA_AREA_NOT_ACCOUNTABLE)))
 			prot |= PROT_WRITE;
@@ -227,7 +270,9 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 		at += l + PAGE_SIZE;
 	}
 	t->nr = k;
-	*nvmas += k;
+	*nvmas += k - nslots;
+	if (nslots)
+		pr_info("task %u: %u premap slots reserved in the template\n", id, nslots);
 	tmpl_nr_tasks++;
 
 	ret = open_page_read(id, &pr, PR_TASK);
