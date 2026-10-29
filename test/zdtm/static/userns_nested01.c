@@ -248,6 +248,9 @@ static void ready_and_sleep(void)
 	sleep_forever();
 }
 
+/* The request being answered: 'q' after C/R, 'b' before */
+static char cur_cmd;
+
 /* Tell T it is ready, then answer its requests with @fn */
 static void __attribute__((unused)) serve(int k, void (*fn)(char *buf, size_t size))
 {
@@ -257,6 +260,7 @@ static void __attribute__((unused)) serve(int k, void (*fn)(char *buf, size_t si
 	while (1) {
 		if (read(cmd_pipe[k][0], &c, 1) != 1)
 			die("read");
+		cur_cmd = c;
 		memset(buf, 0, sizeof(buf));
 		fn(buf, sizeof(buf));
 		if (write(res_pipe[k][1], buf, strlen(buf) + 1) < 0)
@@ -264,9 +268,8 @@ static void __attribute__((unused)) serve(int k, void (*fn)(char *buf, size_t si
 	}
 }
 
-static int __attribute__((unused)) ask(int k, char *buf, size_t size)
+static int __attribute__((unused)) ask_cmd(int k, char c, char *buf, size_t size)
 {
-	char c = 'q';
 	ssize_t n;
 
 	if (write(cmd_pipe[k][1], &c, 1) != 1)
@@ -276,6 +279,11 @@ static int __attribute__((unused)) ask(int k, char *buf, size_t size)
 		return -1;
 	buf[n] = 0;
 	return 0;
+}
+
+static int __attribute__((unused)) ask(int k, char *buf, size_t size)
+{
+	return ask_cmd(k, 'q', buf, size);
 }
 
 static pid_t spawn(unsigned long flags)
@@ -1430,11 +1438,27 @@ static void write_str(const char *path, const char *str)
 	close(fd);
 }
 
-/* What a task of the container sees, after restore */
+/*
+ * The mounts a mount namespace got when it was copied into a less
+ * privileged user namespace are locked: /proc can't be removed (EINVAL).
+ */
+static const char *lock_state(void)
+{
+	if (!umount2("/proc", MNT_DETACH))
+		return "unlocked";
+	return errno == EINVAL ? "locked" : "error";
+}
+
+/* What a task of the container sees, after restore ('b': only the locks, before) */
 static void check_mounts(char *buf, size_t size, const char *tmp, const char *procdir)
 {
 	char path[128], data[64] = {};
 	int fd, n;
+
+	if (cur_cmd == 'b') {
+		snprintf(buf, size, "%s", lock_state());
+		return;
+	}
 
 	snprintf(path, sizeof(path), "%s/f", tmp);
 	fd = open(path, O_RDONLY);
@@ -1464,7 +1488,7 @@ static void check_mounts(char *buf, size_t size, const char *tmp, const char *pr
 		snprintf(buf, size, "remount %s: %s", tmp, strerror(errno));
 		return;
 	}
-	snprintf(buf, size, "ok %s", data);
+	snprintf(buf, size, "ok %s %s", data, lock_state());
 }
 
 #if VARIANT == 8
@@ -1521,9 +1545,28 @@ static pid_t make_tree(void)
 	return clone_userns(0, "0 100000 65536", "0 100000 65536", 0, CLONE_NEWPID | CLONE_NEWNS, run_m1);
 }
 
+static int check_before(void)
+{
+	char buf[1024];
+	int k;
+
+	for (k = 0; k < 2; k++) {
+		if (ask_cmd(k, 'b', buf, sizeof(buf))) {
+			fail("M%d does not answer", k + 1);
+			return -1;
+		}
+		test_msg("M%d before C/R: %s\n", k + 1, buf);
+		if (strcmp(buf, "locked")) {
+			fail("M%d before C/R: %s, expected locked", k + 1, buf);
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static int check_after(void)
 {
-	const char *want[] = { "ok m1-data", "ok m2-data" };
+	const char *want[] = { "ok m1-data locked", "ok m2-data locked" };
 	char buf[1024];
 	int k;
 
@@ -1666,6 +1709,10 @@ static void check_container(char *buf, size_t size, const char *tmp, const char 
 {
 	char sk[256] = {}, mnt[256] = {}, sc[64] = {};
 
+	if (cur_cmd == 'b') {
+		check_mounts(buf, size, tmp, procdir);
+		return;
+	}
 	use_sockets(sk, sizeof(sk));
 	check_mounts(mnt, sizeof(mnt), tmp, procdir);
 	if (seccomp)
@@ -1762,7 +1809,7 @@ static pid_t make_tree(void)
 
 static int check_containers(const char *when)
 {
-	const char *want[] = { "ok|ok outer-data|", "ok|ok inner-data|11 0 0 0" };
+	const char *want[] = { "ok|ok outer-data locked|", "ok|ok inner-data locked|11 0 0 0" };
 	char buf[1024];
 	int k;
 
@@ -1782,6 +1829,15 @@ static int check_containers(const char *when)
 
 static int check_before(void)
 {
+	char buf[1024];
+	int k;
+
+	for (k = 0; k < 2; k++) {
+		if (ask_cmd(k, 'b', buf, sizeof(buf)) || strcmp(buf, "locked")) {
+			fail("Container %d before C/R: %s, expected locked", k, buf);
+			return -1;
+		}
+	}
 	return 0;
 }
 
@@ -1791,7 +1847,7 @@ static int check_after(void)
 }
 #endif
 
-#if VARIANT != 5 && VARIANT != 9
+#if VARIANT != 5 && VARIANT != 8 && VARIANT != 9
 static int check_before(void)
 {
 	return 0;
