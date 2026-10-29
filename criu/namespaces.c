@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <stdio.h>
 #include <dirent.h>
+#include <linux/securebits.h>
 
 #include "page.h"
 #include "rst-malloc.h"
@@ -3199,4 +3200,294 @@ int read_userns_tree(void)
 	}
 
 	return 0;
+}
+
+static int write_userns_setgroups(pid_t pid, bool allowed)
+{
+	int fd;
+
+	/* A new user namespace has the setting of its parent */
+	if (allowed)
+		return 0;
+
+	fd = open_proc_rw(pid, "setgroups");
+	if (fd < 0)
+		return -1;
+	if (write(fd, "deny", 4) != 4) {
+		pr_perror("Can't write setgroups of %d", pid);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+
+	return 0;
+}
+
+/* Run in the parent user namespace of @ns, @pid is in @ns */
+static int write_nested_userns(struct ns_id *ns, pid_t pid, int fd)
+{
+	UsernsEntry *e = ns->user.e;
+	uid_t owner;
+
+	if (write_userns_setgroups(pid, e->setgroups_allowed))
+		return -1;
+	if (write_id_map(pid, e->uid_map, e->n_uid_map, "uid_map"))
+		return -1;
+	if (write_id_map(pid, e->gid_map, e->n_gid_map, "gid_map"))
+		return -1;
+
+	if (ioctl(fd, NS_GET_OWNER_UID, &owner)) {
+		pr_perror("Can't get the owner of user namespace %u", ns->id);
+		return -1;
+	}
+	if (owner != e->owner_uid) {
+		pr_err("User namespace %u has the owner %u, not %u\n", ns->id, owner, e->owner_uid);
+		return -1;
+	}
+
+	return 0;
+}
+
+static int same_ns(int fd, int ofd)
+{
+	struct stat st, ost;
+
+	if (fstat(fd, &st) || fstat(ofd, &ost)) {
+		pr_perror("Can't stat a namespace");
+		return -1;
+	}
+
+	return st.st_ino == ost.st_ino && st.st_dev == ost.st_dev;
+}
+
+/* Is @fd a child of the namespace @parent_fd? */
+static int check_ns_parent(int fd, int parent_fd)
+{
+	int pfd, ret;
+
+	pfd = ioctl(fd, NS_GET_PARENT);
+	if (pfd < 0) {
+		pr_perror("Can't get the parent of a namespace");
+		return -1;
+	}
+	ret = same_ns(pfd, parent_fd);
+	close(pfd);
+
+	return ret;
+}
+
+/*
+ * Create the user namespace @ns from a helper in its parent, the user
+ * namespace of @parent_fd (or the one of criu if it is -1). Returns its fd.
+ */
+static int create_nested_userns(struct ns_id *ns, int parent_fd)
+{
+	UsernsEntry *e = ns->user.e;
+	int ready[2], go[2], fd = -1, status, ret = -1, own = -1;
+	sigset_t blockmask, oldmask;
+	pid_t pid;
+	char c = 0;
+
+	/* The SIGCHLD handler of criu takes any exit of a child for an error */
+	sigemptyset(&blockmask);
+	sigaddset(&blockmask, SIGCHLD);
+	if (sigprocmask(SIG_BLOCK, &blockmask, &oldmask)) {
+		pr_perror("Can't block SIGCHLD");
+		return -1;
+	}
+
+	if (pipe(ready)) {
+		pr_perror("Can't make a pipe");
+		goto out_mask;
+	}
+	if (pipe(go)) {
+		pr_perror("Can't make a pipe");
+		close(ready[0]);
+		close(ready[1]);
+		goto out_mask;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		pr_perror("Can't fork");
+		goto out_pipes;
+	}
+
+	if (pid == 0) {
+		close(ready[0]);
+		close(go[1]);
+
+		if (parent_fd >= 0 && setns(parent_fd, CLONE_NEWUSER)) {
+			pr_perror("Can't enter the parent of user namespace %u", ns->id);
+			_exit(1);
+		}
+		/* Keep the capabilities while the uids change */
+		if (prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP, 0, 0, 0)) {
+			pr_perror("Can't set SECBIT_NO_SETUID_FIXUP");
+			_exit(1);
+		}
+		/* There is no owner gid in the images, see above */
+		if (setresgid(0, 0, 0) && errno != EINVAL) {
+			pr_perror("Can't set the gids");
+			_exit(1);
+		}
+		if (setresuid(e->owner_uid, e->owner_uid, e->owner_uid)) {
+			pr_perror("Can't set the uids to the owner %u of user namespace %u", e->owner_uid, ns->id);
+			_exit(1);
+		}
+		/* So that the parent can open our /proc files to write the maps */
+		if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) {
+			pr_perror("Can't set PR_SET_DUMPABLE");
+			_exit(1);
+		}
+		if (unshare(CLONE_NEWUSER)) {
+			pr_perror("Can't create user namespace %u", ns->id);
+			_exit(1);
+		}
+		if (write(ready[1], &c, 1) != 1 || read(go[0], &c, 1) != 1)
+			_exit(1);
+		_exit(c == 'g' ? 0 : 1);
+	}
+
+	close(ready[1]);
+	ready[1] = -1;
+	close(go[0]);
+	go[0] = -1;
+
+	if (read(ready[0], &c, 1) != 1) {
+		pr_err("The helper could not create user namespace %u\n", ns->id);
+		goto out_wait;
+	}
+
+	fd = open_proc(pid, "ns/user");
+	if (fd < 0)
+		goto out_wait;
+
+	if (parent_fd < 0) {
+		if (write_nested_userns(ns, pid, fd))
+			goto out_wait;
+	} else {
+		pid_t writer;
+
+		writer = fork();
+		if (writer < 0) {
+			pr_perror("Can't fork");
+			goto out_wait;
+		}
+		if (writer == 0) {
+			if (setns(parent_fd, CLONE_NEWUSER)) {
+				pr_perror("Can't enter the parent of user namespace %u", ns->id);
+				_exit(1);
+			}
+			_exit(write_nested_userns(ns, pid, fd) ? 1 : 0);
+		}
+		if (waitpid(writer, &status, 0) != writer || !WIFEXITED(status) || WEXITSTATUS(status)) {
+			pr_err("Can't write the maps of user namespace %u\n", ns->id);
+			goto out_wait;
+		}
+	}
+
+	if (parent_fd < 0) {
+		own = open_proc(PROC_SELF, "ns/user");
+		if (own < 0)
+			goto out_wait;
+	}
+	if (check_ns_parent(fd, parent_fd < 0 ? own : parent_fd) != 1) {
+		pr_err("User namespace %u is not a child of its parent\n", ns->id);
+		goto out_wait;
+	}
+
+	c = 'g';
+	if (write(go[1], &c, 1) != 1) {
+		pr_perror("Can't wake the helper");
+		goto out_wait;
+	}
+	ret = 0;
+out_wait:
+	if (go[1] >= 0)
+		close(go[1]);
+	go[1] = -1;
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+		ret = -1;
+out_pipes:
+	close_safe(&ready[0]);
+	close_safe(&ready[1]);
+	close_safe(&go[0]);
+	close_safe(&go[1]);
+out_mask:
+	sigprocmask(SIG_SETMASK, &oldmask, NULL);
+	close_safe(&own);
+	if (ret) {
+		close_safe(&fd);
+		return -1;
+	}
+
+	return fd;
+}
+
+/*
+ * Create the user namespaces nested below the one of the root task, parents
+ * first. Called by criu before it forks the root task if the root task is
+ * in the user namespace of criu (@before_root), else once the root task is
+ * there and its maps are written.
+ */
+int prepare_userns_tree(bool before_root)
+{
+	struct ns_id *top, *ns;
+	unsigned int level, max_level = 0;
+	int top_fd = -1;
+
+	if (!userns_tree_images)
+		return 0;
+
+	if (before_root == !!(root_ns_mask & CLONE_NEWUSER))
+		return 0;
+
+	top = rst_top_userns();
+	if (root_ns_mask & CLONE_NEWUSER) {
+		top_fd = open_proc(root_item->pid->real, "ns/user");
+		if (top_fd < 0)
+			return -1;
+	}
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next)
+		if (ns->nd == &user_ns_desc && ns != top && ns->user.level > max_level)
+			max_level = ns->user.level;
+
+	for (level = 1; level <= max_level; level++) {
+		for (ns = ns_ids; ns != NULL; ns = ns->next) {
+			int parent_fd, fd;
+
+			if (ns->nd != &user_ns_desc || ns == top || ns->user.level != level)
+				continue;
+
+			if (ns->user.parent == top)
+				parent_fd = top_fd < 0 ? -1 : dup(top_fd);
+			else
+				parent_fd = fdstore_get(ns->user.parent->user.nsfd_id);
+			if (parent_fd < 0 && (ns->user.parent != top || top_fd >= 0)) {
+				pr_err("Can't get the parent of user namespace %u\n", ns->id);
+				goto err;
+			}
+
+			fd = create_nested_userns(ns, parent_fd);
+			close_safe(&parent_fd);
+			if (fd < 0)
+				goto err;
+
+			ns->user.nsfd_id = fdstore_add(fd);
+			close(fd);
+			if (ns->user.nsfd_id < 0)
+				goto err;
+
+			pr_info("Created user namespace %u (parent %u, owner %u)\n", ns->id, ns->user.parent->id,
+				ns->user.e->owner_uid);
+		}
+	}
+
+	close_safe(&top_fd);
+	return 0;
+err:
+	close_safe(&top_fd);
+	return -1;
 }

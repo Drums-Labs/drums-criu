@@ -203,6 +203,7 @@ extern int read_nested_pid_ns_img(void);
 extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i);
 extern int read_userns_tree(void);
 extern bool rst_has_nested_userns(void);
+extern int prepare_userns_tree(bool before_root);
 extern int collect_mnt_namespaces(bool for_dump);
 extern int dump_mnt_namespaces(void);
 extern int dump_namespaces(struct pstree_item *item, unsigned int ns_flags);

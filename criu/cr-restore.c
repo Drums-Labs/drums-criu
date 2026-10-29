@@ -2269,6 +2269,9 @@ static int restore_root_task(struct pstree_item *init)
 		}
 	}
 
+	if (prepare_userns_tree(true))
+		return -1;
+
 	__restore_switch_stage_nw(CR_STATE_ROOT_TASK);
 
 	ret = fork_with_pid(init);
@@ -2308,6 +2311,10 @@ static int restore_root_task(struct pstree_item *init)
 	 * prepare_userns_creds() must be called after filling mappings.
 	 */
 	if ((root_ns_mask & CLONE_NEWUSER) && prepare_userns(init))
+		goto out_kill;
+
+	/* The nested user namespaces, once the one of the root task is there */
+	if (prepare_userns_tree(false))
 		goto out_kill;
 
 	pr_info("Wait until namespaces are created\n");
