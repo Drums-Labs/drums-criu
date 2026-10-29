@@ -145,6 +145,19 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *       mount namespace owned by UM2 copied from the one of M1, with a
  *       slave of D/tmp. It mounts a tmpfs on D/tmp/x and proc of P2 on
  *       D/proc2.
+ * VARIANT 9 (userns_container01): a container in a container, with all of
+ * the above together. The outer one is the init of P1, in UO (owner 0,
+ * "0 100000 65536"), with net, mount, uts and ipc namespaces of its own
+ * owned by UO, sockets, ipc objects, a tmpfs with a file, a read-only bind
+ * mount, a proc of P1, a zombie with other uids and a thread. The inner one
+ * is its child, the init of P2 in UI nested in UO (setgroups deny), with
+ * namespaces of every type of its own owned by UI, its mount namespace
+ * copied from the one of the outer one with a slave of its tmpfs, its own
+ * tmpfs and proc of P2, sockets, a shm segment, a zombie, a seccomp filter
+ * with no_new_privs and a thread. T compares everything the variants above
+ * compare, and after restore both containers use their sockets, mounts
+ * and proc, and the inner one checks its filter.
+ *
  * T reads, for every task, which mount namespace it is in and its owner,
  * and the mounts under D in its mountinfo (mount point, root, type,
  * source, options and propagation, with the peer groups by label). After
@@ -183,6 +196,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #define NR_READY 3
 #elif VARIANT == 8
 #define NR_TASKS 3
+#define NR_READY 2
+#elif VARIANT == 9
+#define NR_TASKS 5
 #define NR_READY 2
 #endif
 
@@ -690,7 +706,9 @@ static int check_after(void)
 	}
 	return 0;
 }
-#elif VARIANT == 5
+#endif
+
+#if VARIANT == 5 || VARIANT == 9
 static void add_filter(int nr, int err)
 {
 	struct sock_filter f[] = {
@@ -724,6 +742,7 @@ static void probe(char *buf, size_t size)
 		snprintf(buf + strlen(buf), size - strlen(buf), "%s%d", i ? " " : "", e[i]);
 }
 
+#if VARIANT == 5
 static void *serve_thread(void *arg)
 {
 	long k = (long)arg;
@@ -822,7 +841,10 @@ static int check_after(void)
 {
 	return check_probes("after C/R");
 }
-#elif VARIANT == 6
+#endif
+#endif
+
+#if VARIANT == 6 || VARIANT == 9
 struct snap;
 static int snap_add(struct snap *s, const char *str);
 static int fd_label(int fd);
@@ -953,6 +975,7 @@ static void use_sockets(char *buf, size_t size)
 	snprintf(buf, size, "ok");
 }
 
+#if VARIANT == 6
 static void run_n2(void)
 {
 	make_sockets();
@@ -1011,6 +1034,7 @@ static int check_after(void)
 	}
 	return 0;
 }
+#endif
 
 #ifndef SYS_pidfd_open
 #define SYS_pidfd_open 434
@@ -1159,7 +1183,9 @@ static int snap_sockets(struct snap *s, pid_t pid)
 	snprintf(out + len, sizeof(out) - len, "\n");
 	return snap_add(s, out);
 }
-#elif VARIANT == 7
+#endif
+
+#if VARIANT == 7 || VARIANT == 9
 static void set_uts(const char *host, const char *dom)
 {
 	if (sethostname(host, strlen(host)) || setdomainname(dom, strlen(dom)))
@@ -1210,6 +1236,7 @@ static void make_ipc(void)
 	close(fd);
 }
 
+#if VARIANT == 7
 static void run_c3(void)
 {
 	if (unshare(CLONE_NEWUTS | CLONE_NEWIPC))
@@ -1250,6 +1277,7 @@ static int check_after(void)
 {
 	return 0;
 }
+#endif
 
 /* The columns @cols (a bit mask) of /proc/sysvipc/<name> */
 static int sysvipc_info(const char *name, unsigned int cols, char *out, size_t size)
@@ -1376,8 +1404,14 @@ static int uts_ipc_info(pid_t pid, char *out, size_t size)
 		return -1;
 	return len;
 }
-#elif VARIANT == 8
+#endif
+
+#if VARIANT == 8 || VARIANT == 9
+#if VARIANT == 8
 #define MNT_DIR "userns_mntns01.mnt"
+#else
+#define MNT_DIR "userns_container01.mnt"
+#endif
 
 static void do_mount(const char *src, const char *dst, const char *type, unsigned long flags, const char *data)
 {
@@ -1433,6 +1467,7 @@ static void check_mounts(char *buf, size_t size, const char *tmp, const char *pr
 	snprintf(buf, size, "ok %s", data);
 }
 
+#if VARIANT == 8
 static void check_m1(char *buf, size_t size)
 {
 	check_mounts(buf, size, MNT_DIR "/tmp", MNT_DIR "/proc");
@@ -1505,6 +1540,7 @@ static int check_after(void)
 	}
 	return 0;
 }
+#endif
 
 #define MAX_PEERS 64
 static int peer_ids[MAX_PEERS], nr_peers;
@@ -1617,7 +1653,145 @@ static int mounts_info(pid_t pid, char *out, size_t size)
 }
 #endif
 
-#if VARIANT != 5
+#if VARIANT == 9
+static void wait_zombie(pid_t pid)
+{
+	siginfo_t si;
+
+	if (waitid(P_PID, pid, &si, WEXITED | WNOWAIT))
+		die("waitid");
+}
+
+static void check_container(char *buf, size_t size, const char *tmp, const char *procdir, int seccomp)
+{
+	char sk[256] = {}, mnt[256] = {}, sc[64] = {};
+
+	use_sockets(sk, sizeof(sk));
+	check_mounts(mnt, sizeof(mnt), tmp, procdir);
+	if (seccomp)
+		probe(sc, sizeof(sc));
+	snprintf(buf, size, "%s|%s|%s", sk, mnt, sc);
+}
+
+static void check_outer(char *buf, size_t size)
+{
+	check_container(buf, size, MNT_DIR "/tmp", MNT_DIR "/proc", 0);
+}
+
+static void check_inner(char *buf, size_t size)
+{
+	check_container(buf, size, MNT_DIR "/tmp/x", MNT_DIR "/proc2", 1);
+}
+
+/* The inner container: init of P2, in UI, with its own namespaces of every type */
+static void run_inner(void)
+{
+	pid_t z;
+
+	if (getpid() != 1)
+		die("the inner container is not an init");
+	set_uts("inner-host", "inner-domain");
+	make_shm(0x1234, "shm of the inner container");
+	make_sockets();
+	do_mount("none", MNT_DIR "/tmp", NULL, MS_SLAVE, NULL);
+	do_mount("tmpfs", MNT_DIR "/tmp/x", "tmpfs", 0, "size=1m");
+	write_str(MNT_DIR "/tmp/x/f", "inner-data");
+	do_mount("proc", MNT_DIR "/proc2", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+
+	z = fork();
+	if (z < 0)
+		die("fork");
+	if (z == 0)
+		_exit(4);
+	wait_zombie(z);
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+		die("PR_SET_NO_NEW_PRIVS");
+	add_filter(SYS_getpriority, 11);
+	start_thread();
+	serve(1, check_inner);
+}
+
+/* The outer container: init of P1, in UO, with its own namespaces of every type */
+static void run_outer(void)
+{
+	pid_t z;
+
+	if (getpid() != 1)
+		die("the outer container is not an init");
+	set_uts("outer-host", "outer-domain");
+	make_ipc();
+	make_sockets();
+	do_mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+	do_mount("tmpfs", MNT_DIR "/tmp", "tmpfs", 0, "size=1m,mode=755");
+	write_str(MNT_DIR "/tmp/f", "outer-data");
+	if (mkdir(MNT_DIR "/tmp/sub", 0755) || mkdir(MNT_DIR "/tmp/x", 0755))
+		die("mkdir");
+	do_mount(MNT_DIR "/tmp/sub", MNT_DIR "/bind", NULL, MS_BIND, NULL);
+	do_mount(NULL, MNT_DIR "/bind", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+	do_mount("proc", MNT_DIR "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	do_mount("none", MNT_DIR "/tmp", NULL, MS_SHARED, NULL);
+
+	z = fork();
+	if (z < 0)
+		die("fork");
+	if (z == 0) {
+		if (setresuid(5, 5, 5))
+			die("setresuid");
+		_exit(3);
+	}
+	wait_zombie(z);
+
+	clone_userns(0, "0 0 1000", "0 0 1000", 1,
+		     CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC, run_inner);
+	start_thread();
+	serve(0, check_outer);
+}
+
+static pid_t make_tree(void)
+{
+	const char *dirs[] = { MNT_DIR, MNT_DIR "/tmp", MNT_DIR "/bind", MNT_DIR "/proc", MNT_DIR "/proc2" };
+	size_t i;
+
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+		if (mkdir(dirs[i], 0755) && errno != EEXIST)
+			die("mkdir");
+	return clone_userns(0, "0 100000 65536", "0 100000 65536", 0,
+			    CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC, run_outer);
+}
+
+static int check_containers(const char *when)
+{
+	const char *want[] = { "ok|ok outer-data|", "ok|ok inner-data|11 0 0 0" };
+	char buf[1024];
+	int k;
+
+	for (k = 0; k < 2; k++) {
+		if (ask(k, buf, sizeof(buf))) {
+			fail("Container %d does not answer %s", k, when);
+			return -1;
+		}
+		test_msg("container %d %s: %s\n", k, when, buf);
+		if (strcmp(buf, want[k])) {
+			fail("Container %d %s: %s, expected %s", k, when, buf, want[k]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int check_before(void)
+{
+	return 0;
+}
+
+static int check_after(void)
+{
+	return check_containers("after C/R");
+}
+#endif
+
+#if VARIANT != 5 && VARIANT != 9
 static int check_before(void)
 {
 	return 0;
@@ -1847,7 +2021,7 @@ static int snap_ns(struct snap *s, pid_t pid)
 		return -1;
 	len += l;
 #endif
-#if VARIANT == 8
+#if VARIANT == 8 || VARIANT == 9
 	if ((l = ns_info(pid, "mnt", 1, 0, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
@@ -1855,7 +2029,7 @@ static int snap_ns(struct snap *s, pid_t pid)
 		return -1;
 	len += l;
 #endif
-#if VARIANT == 7
+#if VARIANT == 7 || VARIANT == 9
 	if ((l = ns_info(pid, "uts", 1, 0, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
@@ -1928,7 +2102,7 @@ static int read_ids(const char *path, int dir, pid_t *ids, int max)
 	return n;
 }
 
-#if VARIANT == 5
+#if VARIANT == 5 || VARIANT == 9
 #ifndef PTRACE_SECCOMP_GET_FILTER
 #define PTRACE_SECCOMP_GET_FILTER 0x420c
 #endif
@@ -1939,6 +2113,10 @@ static int filters_info(pid_t tid, char *out, size_t size)
 	struct sock_filter insns[BPF_MAXINSNS];
 	int len = 0, status;
 	long i, n;
+
+	/* A zombie can't be traced */
+	if (is_zombie(tid) == 1)
+		return snprintf(out, size, " filters=zombie");
 
 	if (ptrace(PTRACE_SEIZE, tid, 0, 0)) {
 		pr_perror("PTRACE_SEIZE %d", tid);
@@ -2007,7 +2185,7 @@ static int snap_thread(struct snap *s, pid_t pid, pid_t tid, int with_state)
 		}
 	}
 	fclose(f);
-#if VARIANT == 5
+#if VARIANT == 5 || VARIANT == 9
 	if (with_state) {
 		int l = filters_info(tid, out + len, sizeof(out) - len);
 
@@ -2037,7 +2215,7 @@ static int snap_task(struct snap *s, pid_t pid)
 	s->nr_tasks++;
 	if (snap_ns(s, pid))
 		return -1;
-#if VARIANT == 6
+#if VARIANT == 6 || VARIANT == 9
 	if (snap_sockets(s, pid))
 		return -1;
 #endif
@@ -2081,7 +2259,7 @@ static int take_snap(struct snap *s)
 {
 	memset(s, 0, sizeof(*s));
 	nr_ns_seen = 0;
-#if VARIANT == 8
+#if VARIANT == 8 || VARIANT == 9
 	nr_peers = 0;
 #endif
 	return snap_task(s, getpid());

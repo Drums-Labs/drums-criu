@@ -209,6 +209,7 @@ TST_NOFILE	:=				\
 		userns_sk01			\
 		userns_utsipc01			\
 		userns_mntns01			\
+		userns_container01		\
 		session02			\
 		session03			\
 		socket-ext			\
@@ -688,6 +689,8 @@ userns_utsipc01:	CFLAGS += -DVARIANT=7
 userns_utsipc01:	LDLIBS += -pthread
 userns_mntns01:		CFLAGS += -DVARIANT=8
 userns_mntns01:		LDLIBS += -pthread
+userns_container01:	CFLAGS += -DVARIANT=9
+userns_container01:	LDLIBS += -pthread
 rlimits01:		LDLIBS += -pthread
 pthread00-pac:		CFLAGS += ${PAC_CFLAGS}
 pthread00-pac:		LDLIBS += -pthread
