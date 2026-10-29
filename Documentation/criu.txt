@@ -402,13 +402,30 @@ are dumped too. *dump* writes a userns image for every user namespace of
 the tree, with its parent, owner uid, uid and gid maps, setgroups setting
 and the namespaces of the tree it owns. On *restore*, they are created
 again with the same owner uid, maps and setgroups setting; the owner gid
-is not known and is not kept. The pid namespaces they own and their net
-namespaces are created in them. A nested user namespace may own pid and
-net namespaces only; a net namespace owned by one is restored with its
-links, addresses, routes and firewall rules, but sockets in it can't be
-dumped if the root task is in the net namespace of criu. Restoring the
-threads of a task in a nested user namespace uses ns_last_pid of the pid
-namespaces it has no capabilities in.
+is not known and is not kept. The pid, net, mount, uts and ipc
+namespaces they own are created in them. A net namespace owned by one is
+restored with its links, addresses, routes, firewall rules and sockets;
+an established TCP connection in a nested net namespace can't be dumped
+if the root task is in the net namespace of criu. Restoring the threads
+of a task in a nested user namespace uses ns_last_pid of the pid
+namespaces it has no capabilities in. Zombies keep their user namespace,
+uids, gids, groups and capability sets.
++
+With this option, tasks may also be in uts and ipc namespaces other than
+the ones of the root task; the shm segments of such an ipc namespace
+can't be attached by its tasks. A proc mount keeps the pid namespace it
+shows, and a tmpfs made in a nested user namespace stays owned by it.
+A nested mount namespace that was copied from another one (by *unshare*(2)
+or *clone*(2)) into its own user namespace is restored the same way: as
+a copy of the mount namespace it was copied from (of criu, if the root
+task is in the mount namespace of criu), so that the kernel locks the
+mounts it got and makes its shared ones slaves as it did, with the
+mounts it made on top. Such a mount namespace may make new tmpfs and
+proc mounts and bind mounts of its mounts only, and must not have
+changed its root (*pivot_root*(2)); else, if the root task has a mount
+namespace of its own, it is restored as a new one, with no locked
+mounts, and if not, *dump* refuses it. Restoring a proc of a nested pid
+namespace needs *move_mount*(2) with MOVE_MOUNT_BENEATH (Linux 6.5).
 
 *-c, --compress*::
     Enable LZ4 compression of memory pages during *dump*.
