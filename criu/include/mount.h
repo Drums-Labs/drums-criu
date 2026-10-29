@@ -128,6 +128,9 @@ struct mount_info {
 
 extern struct mount_info *mntinfo;
 extern int tmpfs_sb_owner(struct mount_info *pm, unsigned int *userns_id);
+extern struct mount_info *mnt_build_tree(struct mount_info *list);
+extern int mnt_fsmount(struct mount_info *mi, const char *fstype, unsigned long sflags, unsigned long mflags,
+		       struct ns_id *userns);
 
 extern void mntinfo_add_list_before(struct mount_info **head, struct mount_info *new);
 

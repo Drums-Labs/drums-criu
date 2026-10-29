@@ -283,8 +283,8 @@ static unsigned int mount_attrs(unsigned long flags)
  * the mount flags of @mflags. The uid= and gid= options are as criu sees
  * them, @userns is the user namespace of the caller to translate them to.
  */
-static int fsmount_mi(struct mount_info *mi, const char *fstype, unsigned long sflags, unsigned long mflags,
-		      struct ns_id *userns)
+int mnt_fsmount(struct mount_info *mi, const char *fstype, unsigned long sflags, unsigned long mflags,
+		struct ns_id *userns)
 {
 	char *opts = NULL, *opt, *save;
 	int fs, mfd = -1;
@@ -377,7 +377,7 @@ static int userns_mount_child(void *_arg)
 		return 1;
 	}
 
-	arg->mfd = fsmount_mi(arg->mi, arg->fstype, arg->flags, arg->flags, arg->userns);
+	arg->mfd = mnt_fsmount(arg->mi, arg->fstype, arg->flags, arg->flags, arg->userns);
 	return arg->mfd < 0;
 }
 
@@ -1520,7 +1520,7 @@ static int replace_proc_mount(struct mount_info *mi)
 	}
 	close(fd);
 
-	mfd = fsmount_mi(mi, "proc", mi->sb_flags, mi->flags, NULL);
+	mfd = mnt_fsmount(mi, "proc", mi->sb_flags, mi->flags, NULL);
 	if (mfd < 0)
 		goto out;
 

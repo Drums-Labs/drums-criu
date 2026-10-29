@@ -1128,7 +1128,7 @@ static int resolve_shared_mounts(struct mount_info *info)
 	return 0;
 }
 
-static struct mount_info *mnt_build_tree(struct mount_info *list)
+struct mount_info *mnt_build_tree(struct mount_info *list)
 {
 	struct mount_info *tree;
 
