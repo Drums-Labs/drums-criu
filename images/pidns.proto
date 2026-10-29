@@ -4,4 +4,15 @@ syntax = "proto2";
 
 message pidns_entry {
 	optional string ext_key		= 1;
+
+	/*
+	 * A pid namespace nested below the one of the root task, dumped
+	 * with --nested-pidns: the id of its parent pid namespace, the pid
+	 * of its init in the pid namespace of the root task, and how many
+	 * levels it is below the pid namespace of the root task (1 for a
+	 * child of it).
+	 */
+	optional uint32			parent_id	= 2;
+	optional uint32			init_pid	= 3;
+	optional uint32			level		= 4;
 }

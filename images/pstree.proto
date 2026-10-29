@@ -18,9 +18,13 @@ message pstree_entry {
 	 * The ids of the task at every pid namespace level, from the pid
 	 * namespace of the root task down to the task's own one, as the
 	 * NSpid, NSpgid and NSsid lines of /proc/<pid>/status show them.
-	 * The last entry is the one in pid, pgid and sid. A task in the
-	 * pid namespace of the root task has one level. ns_threads has
-	 * the NSpid levels of every thread, in the order of threads.
+	 * The first entry is the one in pid, pgid and sid, which are the
+	 * ids in the pid namespace of the root task. The last entry is the
+	 * id in the task's own pid namespace. A task in the pid namespace
+	 * of the root task has one level, and only images dumped with
+	 * --nested-pidns have tasks with more. ns_threads has the NSpid
+	 * levels of every thread, in the order of threads. An id is 0 at
+	 * the levels where a pgid or sid isn't visible.
 	 *
 	 * Images without these fields have one level for every task.
 	 */
