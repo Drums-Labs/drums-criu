@@ -170,7 +170,8 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *       gid 1000 mapped to themselves, "1000 1000 1", setgroups deny, as
  *       Chrome maps them: gid 0 has no mapping); Z unshares UB nested in UA
  *       (the same maps, written by Z itself), so no task is in UA. It has a
- *       thread.
+ *       thread. Its tasks have the groups 4, 24, 27 and 1000 of T, of
+ *       which UA and UB map only 1000.
  *   R1  child of Z, init of P2 owned by UB, own session, with a thread
  *   R2  child of Z, init of P3 owned by UB, own session, with a thread
  *   K   child of Z in P1, own session, with a thread
@@ -1972,6 +1973,11 @@ static void run_z(void)
 
 static pid_t make_tree(void)
 {
+	/* The groups of the user, which the maps of Chrome do not map but its tasks keep */
+	gid_t groups[] = { 4, 24, 27, 1000 };
+
+	if (setgroups(4, groups))
+		die("setgroups");
 	return clone_userns(1000, "1000 1000 1", "1000 1000 1", 1, CLONE_NEWPID | CLONE_NEWNET, run_z);
 }
 
