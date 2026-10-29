@@ -147,6 +147,13 @@ extern struct infect_ctx *compel_infect_ctx(struct parasite_ctl *);
 #define INFECT_X86_PTRACE_MXCSR_BUG (1UL << 4)
 /* After infecting - corrupt extended registers (fault-injection) */
 #define INFECT_CORRUPT_EXTREGS (1UL << 5)
+/*
+ * Restart a system call interrupted with -ERESTART_RESTARTBLOCK (poll() or
+ * nanosleep() with a timeout, a futex wait with a timeout) from its start,
+ * with the arguments it was called with, instead of making it return -EINTR.
+ * Its timeout starts again. x86 only.
+ */
+#define INFECT_RESTART_RESTARTBLOCK (1UL << 6)
 
 /*
  * There are several ways to describe a blob to compel

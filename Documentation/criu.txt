@@ -386,6 +386,16 @@ mount -t cgroup -o devices,freezer none devices,freezer
     Allows to link unlinked files back, if possible (modifies filesystem
     during *restore*).
 
+*--restart-interrupted-syscalls*::
+    A system call with a timeout that *dump* interrupts (*poll*(2),
+    *nanosleep*(2), a *futex*(2) wait) can't be resumed where it was: the
+    rest of its timeout is kept by the kernel, not in the images. By
+    default it returns *EINTR* when the task runs again, after *restore*
+    and, with *--leave-running*, after *dump*. With this option, it is
+    made again from its start instead, with the same arguments, so its
+    timeout starts again. Programs that take *EINTR* for an error (the
+    file watcher of VS Code) keep working. x86 only.
+
 *--nested-pidns*::
     Dump tasks that live in pid namespaces nested below the pid namespace
     of the root task. The init (pid 1) of every nested pid namespace must

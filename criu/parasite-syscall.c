@@ -20,6 +20,7 @@
 #include "crtools.h"
 #include "namespaces.h"
 #include "kerndat.h"
+#include "cr_options.h"
 #include "pstree.h"
 #include "posix-timer.h"
 #include "mem.h"
@@ -429,6 +430,8 @@ struct parasite_ctl *parasite_infect_seized(pid_t pid, struct pstree_item *item,
 		ictx->flags |= INFECT_X86_PTRACE_MXCSR_BUG;
 	if (fault_injected(FI_CORRUPT_EXTREGS))
 		ictx->flags |= INFECT_CORRUPT_EXTREGS;
+	if (opts.restart_interrupted_syscalls)
+		ictx->flags |= INFECT_RESTART_RESTARTBLOCK;
 
 	ictx->log_fd = log_get_fd();
 

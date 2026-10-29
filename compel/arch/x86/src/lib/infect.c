@@ -416,6 +416,21 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
 			set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
 			break;
 		case -ERESTART_RESTARTBLOCK:
+			/*
+			 * The kernel would call restart_syscall(), with the rest of
+			 * the timeout in the restart block of the task, which is not
+			 * kept (the sigreturn of the parasite clears it, and a
+			 * restored task has none). The system call can be made again
+			 * from its start: its arguments are still in the registers.
+			 */
+			if ((flags & INFECT_RESTART_RESTARTBLOCK) &&
+			    get_user_reg(regs, orig_ax) != (user_regs_native(regs) ? 219 : 0) /* __NR_restart_syscall */) {
+				pr_info("Will restore %d with system call %ld restarted\n", pid,
+					(long)get_signed_user_reg(regs, orig_ax));
+				set_user_reg(regs, ax, get_user_reg(regs, orig_ax));
+				set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
+				break;
+			}
 			pr_warn("Will restore %d with interrupted system call\n", pid);
 			set_user_reg(regs, ax, -EINTR);
 			break;
