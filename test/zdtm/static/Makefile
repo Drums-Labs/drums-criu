@@ -76,6 +76,7 @@ TST_NOFILE	:=				\
 		pipe02				\
 		pipe_owner			\
 		pthread00			\
+		restartblock01			\
 		pthread00-pac			\
 		pthread01			\
 		pthread02			\
@@ -666,6 +667,7 @@ uptime_grow:		LDLIBS += -lrt -pthread
 unlink_largefile:	CFLAGS += -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE
 inotify_system_nodel:	CFLAGS += -DNO_DEL
 pthread00:		LDLIBS += -pthread
+restartblock01:		LDLIBS += -pthread
 pidns_nested02:		CFLAGS += -DNEST_DEPTH=2
 pidns_nested02:		LDLIBS += -pthread
 pidns_nested03:		CFLAGS += -DNEST_DEPTH=3

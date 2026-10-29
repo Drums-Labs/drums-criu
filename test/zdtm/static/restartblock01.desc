@@ -1,0 +1,1 @@
+{'flavor': 'h ns', 'opts': '--restart-interrupted-syscalls', 'arch': 'x86_64'}
