@@ -3,16 +3,18 @@
 #
 # Check the tree of user namespaces that dump collects with --nested-pidns.
 #
-# nested: a tree with nested user namespaces (see userns_tree.c). Dump is
-#   refused, but only after it wrote a userns image for every user
-#   namespace; check them. Without --nested-pidns, dump is refused as
-#   before and writes no userns image.
+# nested: a tree with nested user namespaces (see userns_tree.c). Without
+#   --nested-pidns, dump is refused as before and writes no userns image.
+#   With it, dump writes a userns image for every user namespace; check
+#   them. Then restore the images and check that the tasks have the same
+#   pids, maps, setgroups and user and pid namespace relations.
 # flat: a tree with a nested pid namespace and no nested user namespace.
 #   Dump passes; check the userns image against the ids in the ids
 #   images, then restore the tree.
 #
 # Run as root from this directory after building criu.
 
+import fcntl
 import glob
 import json
 import os
@@ -98,6 +100,47 @@ def added_ns(log):
     return ret
 
 
+NS_GET_USERNS = 0xb701
+NS_GET_PARENT = 0xb702
+
+
+def ns_snapshot(pids):
+    # Per task: maps, setgroups, and its user and pid namespaces, their
+    # owners and parents, named by the order the walk meets them
+    labels = {}
+
+    def label(fd):
+        return labels.setdefault(os.fstat(fd).st_ino, len(labels))
+
+    def rel(fd, req):
+        try:
+            nfd = fcntl.ioctl(fd, req)
+        except OSError:
+            return '-'
+        try:
+            return label(nfd)
+        finally:
+            os.close(nfd)
+
+    ret = []
+    for t in sorted(pids):
+        pid = pids[t]
+        line = [t]
+        for name in ('uid_map', 'gid_map', 'setgroups'):
+            with open('/proc/%d/%s' % (pid, name)) as f:
+                line.append(' '.join(f.read().split()))
+        for name in ('user', 'pid'):
+            fd = os.open('/proc/%d/ns/%s' % (pid, name), os.O_RDONLY)
+            try:
+                line.append('%s=%d/p%s' % (name, label(fd), rel(fd, NS_GET_PARENT)))
+                if name == 'pid':
+                    line.append('o%s' % rel(fd, NS_GET_USERNS))
+            finally:
+                os.close(fd)
+        ret.append(' '.join(str(x) for x in line))
+    return ret
+
+
 def ext(m):
     return [(e['first'], e['lower_first'], e['count']) for e in m]
 
@@ -111,10 +154,23 @@ def test_nested():
     p, pids = start('nested')
     d = os.path.join(OUT, 'nested')
     try:
+        ret, log = criu('dump', d + '-old', '-t', str(pids['R']))
+        check(ret != 0 and "Can't dump nested user namespace for" in log,
+              'nested: without --nested-pidns, refused as before')
+        check(not glob.glob(os.path.join(d + '-old', 'userns-*.img')), 'nested: no userns image without the option')
+        alive = all(os.path.exists('/proc/%d' % pid) for pid in pids.values())
+        check(alive, 'nested: the tree runs on after the refused dump')
+
+        before = ns_snapshot(pids)
+        with open(os.path.join(OUT, 'nested-before.txt'), 'w') as f:
+            f.write('\n'.join(before) + '\n')
+
         ret, log = criu('dump', d, '-t', str(pids['R']), '--nested-pidns')
-        check(ret != 0, 'nested: dump is refused')
-        check("Can't dump 5 nested user namespaces, restore can't create them yet" in log,
-              'nested: refused for the 5 nested user namespaces')
+        check(ret == 0, 'nested: dump passes')
+        check('Dumped 5 nested user namespaces' in log, 'nested: the 5 nested user namespaces are dumped')
+        if ret:
+            return
+        p.wait()
 
         add = added_ns(log)
         uns = load_userns(d)
@@ -173,13 +229,19 @@ def test_nested():
             f.write(out.stdout + out.stderr)
         check(out.returncode == 0 and out.stdout.count('userns ') == 6, "nested: 'crit x userns' shows 6")
 
-        ret, log = criu('dump', d + '-old', '-t', str(pids['R']))
-        check(ret != 0 and "Can't dump nested user namespace for" in log,
-              'nested: without --nested-pidns, refused as before')
-        check(not glob.glob(os.path.join(d + '-old', 'userns-*.img')), 'nested: no userns image without the option')
-
+        ret = subprocess.call([CRIU, 'restore', '-D', d, '-o', 'restore.log', '-v4', '-d', '--nested-pidns'],
+                              stdin=subprocess.DEVNULL)
+        check(ret == 0, 'nested: restore of the images passes')
+        if ret:
+            return
         alive = all(os.path.exists('/proc/%d' % pid) for pid in pids.values())
-        check(alive, 'nested: the tree runs on after the refused dumps')
+        check(alive, 'nested: the restored tree has the same pids')
+        if alive:
+            after = ns_snapshot(pids)
+            with open(os.path.join(OUT, 'nested-after.txt'), 'w') as f:
+                f.write('\n'.join(after) + '\n')
+            check(after == before, 'nested: the restored tasks have the same maps, setgroups and namespaces')
+        os.killpg(pids['R'], signal.SIGKILL)
     finally:
         stop(p)
 
