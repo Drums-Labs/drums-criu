@@ -28,6 +28,7 @@
 #include <sys/sem.h>
 #include <sys/utsname.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -133,6 +134,24 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  * sizes, the semaphore values) and kernel/msgmax of its ipc namespace, from
  * a child of T in those namespaces.
  *
+ * VARIANT 8 (userns_mntns01): mount namespaces owned by nested user
+ * namespaces, with the mounts of a nested container in D (a directory
+ * made by T).
+ *   M1  init of P1, in UM (owner 0, "0 100000 65536"), in a mount
+ *       namespace owned by UM with everything private, with a thread. It
+ *       mounts a tmpfs on D/tmp with a file, a tmpfs on D/tmp/sub/in, a
+ *       read-only bind of D/tmp/sub on D/bind, and proc of P1 on D/proc.
+ *   M2  child of M1, init of P2, in UM2 nested in UM ("0 0 1000"), in a
+ *       mount namespace owned by UM2 copied from the one of M1, with a
+ *       slave of D/tmp. It mounts a tmpfs on D/tmp/x and proc of P2 on
+ *       D/proc2.
+ * T reads, for every task, which mount namespace it is in and its owner,
+ * and the mounts under D in its mountinfo (mount point, root, type,
+ * source, options and propagation, with the peer groups by label). After
+ * restore, M1 and M2 read the file, check that their proc shows their pid
+ * namespace and remount their tmpfs, which only works if the user
+ * namespace that owns the mount namespace also owns the tmpfs.
+ *
  * T reads, for every task and thread: NSpid, NSpgid, NSsid, State, Uid, Gid
  * and Groups; for every task: uid_map, gid_map, setgroups, which user, pid
  * and net namespaces it shares with the others, the parent of its user
@@ -162,6 +181,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #elif VARIANT == 7
 #define NR_TASKS 4
 #define NR_READY 3
+#elif VARIANT == 8
+#define NR_TASKS 3
+#define NR_READY 2
 #endif
 
 /* The tasks that answer requests of T after restore, see serve() */
@@ -1354,6 +1376,245 @@ static int uts_ipc_info(pid_t pid, char *out, size_t size)
 		return -1;
 	return len;
 }
+#elif VARIANT == 8
+#define MNT_DIR "userns_mntns01.mnt"
+
+static void do_mount(const char *src, const char *dst, const char *type, unsigned long flags, const char *data)
+{
+	if (mount(src, dst, type, flags, data)) {
+		pr_perror("mount %s on %s", type ? type : src, dst);
+		_exit(1);
+	}
+}
+
+static void write_str(const char *path, const char *str)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+	if (fd < 0 || write(fd, str, strlen(str)) != (ssize_t)strlen(str))
+		die(path);
+	close(fd);
+}
+
+/* What a task of the container sees, after restore */
+static void check_mounts(char *buf, size_t size, const char *tmp, const char *procdir)
+{
+	char path[128], data[64] = {};
+	int fd, n;
+
+	snprintf(path, sizeof(path), "%s/f", tmp);
+	fd = open(path, O_RDONLY);
+	if (fd < 0 || (n = read(fd, data, sizeof(data) - 1)) < 0) {
+		snprintf(buf, size, "read %s: %s", path, strerror(errno));
+		return;
+	}
+	close(fd);
+	data[n] = 0;
+
+	/* pid 1 of the proc mount is the init of the pid namespace of the task */
+	snprintf(path, sizeof(path), "%s/1/ns/pid", procdir);
+	{
+		struct stat a, b;
+
+		if (stat(path, &a) || stat("/proc/self/ns/pid", &b)) {
+			snprintf(buf, size, "stat %s: %s", path, strerror(errno));
+			return;
+		}
+		if (a.st_ino != b.st_ino) {
+			snprintf(buf, size, "%s is not the proc of the pid namespace of the task", procdir);
+			return;
+		}
+	}
+
+	if (mount(NULL, tmp, NULL, MS_REMOUNT, "size=2m")) {
+		snprintf(buf, size, "remount %s: %s", tmp, strerror(errno));
+		return;
+	}
+	snprintf(buf, size, "ok %s", data);
+}
+
+static void check_m1(char *buf, size_t size)
+{
+	check_mounts(buf, size, MNT_DIR "/tmp", MNT_DIR "/proc");
+}
+
+static void check_m2(char *buf, size_t size)
+{
+	check_mounts(buf, size, MNT_DIR "/tmp/x", MNT_DIR "/proc2");
+}
+
+static void run_m2(void)
+{
+	if (getpid() != 1)
+		die("M2 is not an init");
+	do_mount("none", MNT_DIR "/tmp", NULL, MS_SLAVE, NULL);
+	do_mount("tmpfs", MNT_DIR "/tmp/x", "tmpfs", 0, "size=1m");
+	write_str(MNT_DIR "/tmp/x/f", "m2-data");
+	do_mount("proc", MNT_DIR "/proc2", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	serve(1, check_m2);
+}
+
+static void run_m1(void)
+{
+	if (getpid() != 1)
+		die("M1 is not an init");
+	do_mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+	do_mount("tmpfs", MNT_DIR "/tmp", "tmpfs", 0, "size=1m,mode=755");
+	write_str(MNT_DIR "/tmp/f", "m1-data");
+	if (mkdir(MNT_DIR "/tmp/sub", 0755) || mkdir(MNT_DIR "/tmp/sub/in", 0755) || mkdir(MNT_DIR "/tmp/x", 0755))
+		die("mkdir");
+	do_mount("tmpfs", MNT_DIR "/tmp/sub/in", "tmpfs", 0, "size=512k");
+	do_mount(MNT_DIR "/tmp/sub", MNT_DIR "/bind", NULL, MS_BIND, NULL);
+	do_mount(NULL, MNT_DIR "/bind", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+	do_mount("proc", MNT_DIR "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	/* M2 gets a slave of D/tmp */
+	do_mount("none", MNT_DIR "/tmp", NULL, MS_SHARED, NULL);
+
+	clone_userns(0, "0 0 1000", "0 0 1000", 0, CLONE_NEWPID | CLONE_NEWNS, run_m2);
+	start_thread();
+	serve(0, check_m1);
+}
+
+static pid_t make_tree(void)
+{
+	const char *dirs[] = { MNT_DIR, MNT_DIR "/tmp", MNT_DIR "/bind", MNT_DIR "/proc", MNT_DIR "/proc2" };
+	size_t i;
+
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+		if (mkdir(dirs[i], 0755) && errno != EEXIST)
+			die("mkdir");
+	return clone_userns(0, "0 100000 65536", "0 100000 65536", 0, CLONE_NEWPID | CLONE_NEWNS, run_m1);
+}
+
+static int check_after(void)
+{
+	const char *want[] = { "ok m1-data", "ok m2-data" };
+	char buf[1024];
+	int k;
+
+	for (k = 0; k < 2; k++) {
+		if (ask(k, buf, sizeof(buf))) {
+			fail("M%d does not answer", k + 1);
+			return -1;
+		}
+		test_msg("M%d: %s\n", k + 1, buf);
+		if (strcmp(buf, want[k])) {
+			fail("M%d: %s, expected %s", k + 1, buf, want[k]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+#define MAX_PEERS 64
+static int peer_ids[MAX_PEERS], nr_peers;
+
+static int peer_label(int id)
+{
+	int i;
+
+	for (i = 0; i < nr_peers; i++)
+		if (peer_ids[i] == id)
+			return i;
+	if (nr_peers == MAX_PEERS)
+		return -1;
+	peer_ids[nr_peers] = id;
+	return nr_peers++;
+}
+
+struct mnt_line {
+	char mp[PATH_MAX];
+	char text[2048];
+};
+
+static int cmp_mnt_line(const void *a, const void *b)
+{
+	const struct mnt_line *x = a, *y = b;
+	int r = strcmp(x->mp, y->mp);
+
+	/* Overmounts at the same place keep their order */
+	return r ? r : (x < y ? -1 : 1);
+}
+
+#define MAX_MNT_LINES 64
+
+/*
+ * The mounts under D in the mountinfo of @pid, with peer groups by label,
+ * sorted by mount point: the kernel lists mounts in the order they were
+ * attached, which restore does not keep for mounts at different places.
+ */
+static int mounts_info(pid_t pid, char *out, size_t size)
+{
+	static struct mnt_line lines[MAX_MNT_LINES];
+	char path[64], *line = NULL, cwd[PATH_MAX];
+	size_t lsize = 0, dlen;
+	int len = 0, n = 0, i;
+	FILE *f;
+
+	if (!getcwd(cwd, sizeof(cwd)))
+		return -1;
+	snprintf(cwd + strlen(cwd), sizeof(cwd) - strlen(cwd), "/%s", MNT_DIR);
+	dlen = strlen(cwd);
+
+	snprintf(path, sizeof(path), "/proc/%d/mountinfo", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	while (getline(&line, &lsize, f) > 0) {
+		char root[PATH_MAX], mp[PATH_MAX], opts[256], type[64], src[256], sopts[512];
+		char *sep, *tag, *save;
+		int id, pid_, maj, mnr, off = 0, l;
+
+		sep = strstr(line, " - ");
+		if (!sep)
+			continue;
+		*sep = 0;
+		if (sscanf(line, "%d %d %d:%d %s %s %s%n", &id, &pid_, &maj, &mnr, root, mp, opts, &off) != 7)
+			continue;
+		if (strncmp(mp, cwd, dlen) || (mp[dlen] && mp[dlen] != '/'))
+			continue;
+		if (sscanf(sep + 3, "%63s %255s %511s", type, src, sopts) != 3)
+			continue;
+		if (n == MAX_MNT_LINES)
+			break;
+		snprintf(lines[n].mp, sizeof(lines[n].mp), "%s", mp + dlen);
+		l = snprintf(lines[n].text, sizeof(lines[n].text), "{%s %s %s %s %s %s", mp + dlen, root, type, src,
+			     opts, sopts);
+		for (tag = strtok_r(line + off, " ", &save); tag; tag = strtok_r(NULL, " ", &save)) {
+			int peer;
+
+			if (sscanf(tag, "shared:%d", &peer) == 1)
+				l += snprintf(lines[n].text + l, sizeof(lines[n].text) - l, " shared:%d", peer);
+			else if (sscanf(tag, "master:%d", &peer) == 1)
+				l += snprintf(lines[n].text + l, sizeof(lines[n].text) - l, " master:%d", peer);
+			else
+				l += snprintf(lines[n].text + l, sizeof(lines[n].text) - l, " %s", tag);
+		}
+		snprintf(lines[n].text + l, sizeof(lines[n].text) - l, "}");
+		n++;
+	}
+	free(line);
+	fclose(f);
+
+	qsort(lines, n, sizeof(lines[0]), cmp_mnt_line);
+
+	/* The peer groups by label, in the sorted order */
+	len += snprintf(out + len, size - len, " mounts=[");
+	for (i = 0; i < n; i++) {
+		char *p = lines[i].text, *q;
+		int peer;
+
+		while ((q = strstr(p, ":")) && (q - p) >= 6 &&
+		       (!strncmp(q - 6, "shared", 6) || !strncmp(q - 6, "master", 6))) {
+			len += snprintf(out + len, size - len, "%.*s", (int)(q + 1 - p), p);
+			peer = strtol(q + 1, &p, 10);
+			len += snprintf(out + len, size - len, "%d", peer_label(peer));
+		}
+		len += snprintf(out + len, size - len, "%s", p);
+	}
+	len += snprintf(out + len, size - len, "]");
+	return len;
+}
 #endif
 
 #if VARIANT != 5
@@ -1586,7 +1847,15 @@ static int snap_ns(struct snap *s, pid_t pid)
 		return -1;
 	len += l;
 #endif
-#if VARIANT >= 7
+#if VARIANT == 8
+	if ((l = ns_info(pid, "mnt", 1, 0, out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
+	if ((l = mounts_info(pid, out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
+#endif
+#if VARIANT == 7
 	if ((l = ns_info(pid, "uts", 1, 0, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
@@ -1812,6 +2081,9 @@ static int take_snap(struct snap *s)
 {
 	memset(s, 0, sizeof(*s));
 	nr_ns_seen = 0;
+#if VARIANT == 8
+	nr_peers = 0;
+#endif
 	return snap_task(s, getpid());
 }
 
