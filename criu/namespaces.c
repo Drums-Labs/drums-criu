@@ -3299,9 +3299,10 @@ static int write_nested_userns(struct ns_id *ns, pid_t pid, int fd)
 
 	if (write_userns_setgroups(pid, e->setgroups_allowed))
 		return -1;
-	if (write_id_map(pid, e->uid_map, e->n_uid_map, "uid_map"))
+	/* No map was written to it, e.g. a task unshared it and exited */
+	if (e->n_uid_map && write_id_map(pid, e->uid_map, e->n_uid_map, "uid_map"))
 		return -1;
-	if (write_id_map(pid, e->gid_map, e->n_gid_map, "gid_map"))
+	if (e->n_gid_map && write_id_map(pid, e->gid_map, e->n_gid_map, "gid_map"))
 		return -1;
 
 	if (ioctl(fd, NS_GET_OWNER_UID, &owner)) {
