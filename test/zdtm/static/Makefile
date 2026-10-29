@@ -421,6 +421,7 @@ TST_FILE	=				\
 
 TST_DIR		=				\
 		cwd00				\
+		ghost_open_race			\
 		cwd01				\
 		cwd02				\
 		overmount_dev			\
