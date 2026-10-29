@@ -212,6 +212,7 @@ extern int collect_nested_pid_namespaces(void);
 extern int collect_user_ns_tree(void);
 extern bool has_nested_net_ns(void);
 extern bool has_nested_uts_ipc_ns(void);
+extern int mnt_ns_owner(struct ns_id *mntns, int *level, unsigned int *userns_id);
 extern bool rst_nested_uts_ipc_ns(void);
 extern int prepare_nested_uts_ipc_ns(void);
 extern int restore_task_uts_ipc_ns(struct pstree_item *item);

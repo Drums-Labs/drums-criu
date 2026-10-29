@@ -2485,6 +2485,45 @@ static struct userns_node *lookup_userns_node(unsigned int kid)
 	return NULL;
 }
 
+/*
+ * On dump with --nested-pidns: the user namespace that owns the mount
+ * namespace @mntns, how many levels it is below the one of the root task
+ * and its id in the images. Returns its fd, or -1 on error.
+ */
+int mnt_ns_owner(struct ns_id *mntns, int *level, unsigned int *userns_id)
+{
+	struct userns_node *n;
+	struct stat st;
+	int fd, ufd;
+
+	fd = open_proc(mntns->ns_pid, "ns/mnt");
+	if (fd < 0)
+		return -1;
+	ufd = ioctl(fd, NS_GET_USERNS);
+	close(fd);
+	if (ufd < 0) {
+		pr_perror("Can't get the owner of mount namespace %u", mntns->id);
+		return -1;
+	}
+	if (fstat(ufd, &st)) {
+		pr_perror("Can't stat the owner of mount namespace %u", mntns->id);
+		close(ufd);
+		return -1;
+	}
+
+	n = lookup_userns_node(st.st_ino);
+	if (!n) {
+		pr_err("Mount namespace %u is owned by a user namespace out of the tree\n", mntns->id);
+		close(ufd);
+		return -1;
+	}
+	*userns_id = n->id;
+	for (*level = 0; n->parent; n = n->parent)
+		(*level)++;
+
+	return ufd;
+}
+
 static struct userns_node *alloc_userns_node(int fd, unsigned int kid)
 {
 	struct userns_node *n;

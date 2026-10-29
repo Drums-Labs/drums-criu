@@ -1693,6 +1693,83 @@ static int dump_one_fs(struct mount_info *mi)
 	return -1;
 }
 
+/*
+ * The pid namespace that a proc mount shows: the one of its pid 1, which is
+ * the init of that namespace. 0 if it is not a pid namespace of the tree,
+ * or it has no init.
+ */
+static unsigned int proc_mount_pidns(struct mount_info *pm)
+{
+	char link[64];
+	unsigned int kid;
+	struct ns_id *ns;
+	ssize_t len;
+	int fd;
+
+	fd = open_mountpoint(pm);
+	if (fd < 0)
+		return 0;
+	len = readlinkat(fd, "1/ns/pid", link, sizeof(link) - 1);
+	close(fd);
+	if (len < 0) {
+		pr_warn("Can't find the pid namespace of the proc mount %d\n", pm->mnt_id);
+		return 0;
+	}
+	link[len] = '\0';
+
+	if (sscanf(link, "pid:[%u]", &kid) != 1)
+		return 0;
+	ns = lookup_ns_by_kid(kid, &pid_ns_desc);
+	if (!ns) {
+		pr_info("The proc mount %d shows a pid namespace out of the tree\n", pm->mnt_id);
+		return 0;
+	}
+
+	return ns->id;
+}
+
+/*
+ * With --nested-pidns, a tmpfs that a nested container made is owned by the
+ * user namespace of the container, which can remount it. The kernel shows
+ * the owner nowhere: take the least nested owner of the mount namespaces
+ * that have a mount of the superblock. Returns the fd of that user
+ * namespace and its id in *userns_id, or -1 if it is the one of the root
+ * task, -2 on error.
+ */
+int tmpfs_sb_owner(struct mount_info *pm, unsigned int *userns_id)
+{
+	int best_level = -1, best_fd = -1, level, fd;
+	unsigned int id;
+	struct mount_info *m;
+
+	if (!opts.nested_pidns)
+		return -1;
+
+	for (m = mntinfo; m != NULL; m = m->next) {
+		if (m->s_dev != pm->s_dev || !m->nsid)
+			continue;
+		fd = mnt_ns_owner(m->nsid, &level, &id);
+		if (fd < 0) {
+			close_safe(&best_fd);
+			return -2;
+		}
+		if (best_level < 0 || level < best_level) {
+			close_safe(&best_fd);
+			best_fd = fd;
+			best_level = level;
+			*userns_id = id;
+		} else
+			close(fd);
+	}
+
+	if (best_level <= 0) {
+		close_safe(&best_fd);
+		return -1;
+	}
+
+	return best_fd;
+}
+
 static int dump_one_mountpoint(struct mount_info *pm, struct cr_img *img)
 {
 	MntEntry me = MNT_ENTRY__INIT;
@@ -1741,6 +1818,20 @@ static int dump_one_mountpoint(struct mount_info *pm, struct cr_img *img)
 	if (pm->internal_sharing) {
 		me.has_internal_sharing = true;
 		me.internal_sharing = true;
+	}
+
+	if (opts.nested_pidns && pm->fstype->code == FSTYPE__PROC) {
+		me.proc_pid_ns_id = proc_mount_pidns(pm);
+		me.has_proc_pid_ns_id = me.proc_pid_ns_id != 0;
+	}
+
+	if (opts.nested_pidns && pm->fstype->code == FSTYPE__TMPFS) {
+		int fd = tmpfs_sb_owner(pm, &me.sb_user_ns_id);
+
+		if (fd == -2)
+			return -1;
+		me.has_sb_user_ns_id = fd >= 0;
+		close_safe(&fd);
 	}
 
 	if (pm->external)

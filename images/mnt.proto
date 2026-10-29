@@ -59,4 +59,18 @@ message mnt_entry {
 	optional uint32		sb_flags		= 17 [(criu).hex = true];
 	/* user defined mapping for external mount */
 	optional string		ext_key			= 18;
+
+	/*
+	 * A proc mount dumped with --nested-pidns: the pid namespace it shows,
+	 * if that is one of the tree.
+	 */
+	optional uint32		proc_pid_ns_id		= 19;
+
+	/*
+	 * A tmpfs dumped with --nested-pidns, if a nested user namespace owns
+	 * it: that user namespace, the least nested owner of the mount
+	 * namespaces it is in. Its content is then dumped by root of that
+	 * user namespace, with the ids as seen there.
+	 */
+	optional uint32		sb_user_ns_id		= 20;
 }

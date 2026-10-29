@@ -92,6 +92,11 @@ struct mount_info {
 	struct mount_info *next;
 	struct ns_id *nsid;
 
+	/* A proc mount: the id of the pid namespace it shows, 0 if unknown */
+	unsigned int proc_pidns_id;
+	/* A tmpfs: the id of the nested user namespace that owns it, 0 if none */
+	unsigned int sb_userns_id;
+
 	char *external;
 	bool internal_sharing;
 
@@ -122,6 +127,7 @@ struct mount_info {
 };
 
 extern struct mount_info *mntinfo;
+extern int tmpfs_sb_owner(struct mount_info *pm, unsigned int *userns_id);
 
 extern void mntinfo_add_list_before(struct mount_info **head, struct mount_info *new);
 

@@ -442,7 +442,10 @@ close_mnt_fd:
 
 static int tmpfs_dump(struct mount_info *pm)
 {
-	int ret = -1, fd = -1, userns_pid = -1;
+	char *argv[] = { "tar", "--create", "--gzip", "--no-unquote", "--no-wildcards", "--one-file-system",
+			 "--check-links", "--sparse", "--numeric-owner", "--directory", "/proc/self/fd/0", ".", NULL };
+	int ret = -1, fd = -1, userns_pid = -1, userns_fd;
+	unsigned int userns_id;
 	struct cr_img *img;
 	int tmp_fds[3], ntmp_fds = 0, i;
 
@@ -480,11 +483,21 @@ static int tmpfs_dump(struct mount_info *pm)
 	if (root_ns_mask & CLONE_NEWUSER)
 		userns_pid = root_item->pid->real;
 
-	ret = cr_system_userns(fd, img_raw_fd(img), -1, "tar",
-			       (char *[]){ "tar", "--create", "--gzip", "--no-unquote", "--no-wildcards",
-					   "--one-file-system", "--check-links", "--sparse",
-					   "--numeric-owner", "--directory", "/proc/self/fd/0", ".", NULL },
-			       0, userns_pid);
+	/*
+	 * A tmpfs owned by a nested user namespace: its root dumps the
+	 * content, the ids are as seen there, see tmpfs_restore().
+	 */
+	userns_fd = tmpfs_sb_owner(pm, &userns_id);
+	if (userns_fd == -2) {
+		close_image(img);
+		goto out;
+	}
+
+	if (userns_fd >= 0)
+		ret = cr_system_userns_fd(fd, img_raw_fd(img), -1, "tar", argv, 0, userns_fd);
+	else
+		ret = cr_system_userns(fd, img_raw_fd(img), -1, "tar", argv, 0, userns_pid);
+	close_safe(&userns_fd);
 
 	if (ret)
 		pr_err("Can't dump tmpfs content\n");
