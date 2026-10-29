@@ -1102,6 +1102,7 @@ static inline int fork_with_pid(struct pstree_item *item)
 	struct ns_id *pid_ns = NULL;
 	bool external_pidns = false;
 	pid_t set_tid[MAX_PID_NS_LEVELS];
+	bool pidns_entered = false;
 	int nr_set_tid = 0;
 	bool locked = false;
 	int ret = -1;
@@ -1244,6 +1245,17 @@ static inline int fork_with_pid(struct pstree_item *item)
 		}
 	}
 
+	/*
+	 * The init of a pid namespace owned by a nested user namespace: the
+	 * namespace is created in that user namespace, the task is forked
+	 * into it without CLONE_NEWPID.
+	 */
+	if (rst_init_of_userns_pidns(item)) {
+		if (enter_pid_ns_in_userns(pid_ns))
+			goto err_unlock;
+		pidns_entered = true;
+	}
+
 	if (tmpl_child)
 		tmpl_before_fork(item);
 
@@ -1277,6 +1289,24 @@ static inline int fork_with_pid(struct pstree_item *item)
 		int e = errno;
 
 		tmpl_after_fork(current);
+		errno = e;
+	}
+
+	if (pidns_entered) {
+		int e = errno, fd;
+
+		/* Back to the own pid namespace for the other children */
+		fd = open_proc(PROC_SELF, "ns/pid");
+		if (fd < 0 || setns(fd, CLONE_NEWPID)) {
+			pr_perror("Can't go back to the own pid namespace");
+			close_safe(&fd);
+			if (ret > 0)
+				kill(ret, SIGKILL);
+			ret = -1;
+			goto err_unlock;
+		}
+		close(fd);
+		close_pid_proc();
 		errno = e;
 	}
 
@@ -1564,6 +1594,18 @@ static int switch_pid_for_children(bool *entered, struct pstree_item *child)
 	BUG_ON(!ns);
 
 	if (ns->pid.init_pid == vpid(child) && !futex_get(&ns->pid.created)) {
+		if (ns->user_ns) {
+			int ret;
+
+			lock_last_pid();
+			ret = enter_pid_ns_in_userns(ns);
+			unlock_last_pid();
+			if (ret)
+				return -1;
+			*entered = true;
+			return 0;
+		}
+
 		pr_info("Unsharing pid namespace %u for its init %d\n", ns->id, vpid(child));
 		if (unshare(CLONE_NEWPID)) {
 			pr_perror("Can't unshare pid namespace %u", ns->id);

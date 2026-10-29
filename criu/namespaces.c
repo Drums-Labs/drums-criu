@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <dirent.h>
 #include <linux/securebits.h>
@@ -3035,6 +3036,23 @@ static struct ns_id *rst_top_userns(void)
 	return lookup_ns_by_id(root_item->ids->user_ns_id, &user_ns_desc);
 }
 
+/*
+ * The task is the init of a pid namespace owned by a nested user namespace,
+ * and its parent forks it there with setns() (not as the init of a pid
+ * namespace for children, which switch_pid_for_children() handles).
+ */
+bool rst_init_of_userns_pidns(struct pstree_item *item)
+{
+	struct ns_id *ns;
+
+	if (!userns_tree_images || !item->ids || !item->parent || rst_own_pid(item) != INIT_PID ||
+	    rst_in_pid_for_children(item))
+		return false;
+
+	ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+	return ns && ns->user_ns && ns->pid.init_pid == vpid(item);
+}
+
 /* 1 if it is the image of a nested user namespace, 0 if not */
 static int read_nested_userns_img(unsigned int id)
 {
@@ -3490,4 +3508,134 @@ int prepare_userns_tree(bool before_root)
 err:
 	close_safe(&top_fd);
 	return -1;
+}
+
+#ifndef PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE
+#define PIDFS_IOCTL_MAGIC		     0xFF
+#define PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE _IO(PIDFS_IOCTL_MAGIC, 6)
+#endif
+
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+
+struct userns_ns_arg {
+	int userns_fd;
+	int ns_fd;
+	unsigned long cflag;
+};
+
+/*
+ * Run with call_in_child_process(): enter the user namespace and create the
+ * namespace there. The fd table is shared with the caller.
+ */
+static int do_create_ns_in_userns(void *_arg)
+{
+	struct userns_ns_arg *arg = _arg;
+	int pidfd;
+
+	if (setns(arg->userns_fd, CLONE_NEWUSER)) {
+		pr_perror("Can't enter a nested user namespace");
+		return 1;
+	}
+
+	if (unshare(arg->cflag)) {
+		pr_perror("Can't create a namespace in a nested user namespace");
+		return 1;
+	}
+
+	/*
+	 * The new pid namespace has no init, /proc has no link for it yet.
+	 * The pidfd ioctl gives it.
+	 */
+	pidfd = syscall(__NR_pidfd_open, getpid(), 0);
+	if (pidfd < 0) {
+		pr_perror("Can't open a pidfd");
+		return 1;
+	}
+	arg->ns_fd = ioctl(pidfd, PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE, 0);
+	if (arg->ns_fd < 0)
+		pr_perror("Can't get the pid namespace for children");
+	close(pidfd);
+
+	return arg->ns_fd < 0;
+}
+
+/* Create a namespace owned by the nested user namespace of @ns, returns its fd */
+static int create_ns_in_userns(struct ns_id *ns, unsigned long cflag)
+{
+	struct userns_ns_arg arg = { .ns_fd = -1, .cflag = cflag };
+	int owner, ret;
+
+	arg.userns_fd = fdstore_get(ns->user_ns->user.nsfd_id);
+	if (arg.userns_fd < 0)
+		return -1;
+
+	ret = call_in_child_process(do_create_ns_in_userns, &arg);
+	if (ret || arg.ns_fd < 0) {
+		pr_err("Can't create %s namespace %u in user namespace %u\n", ns->nd->str, ns->id, ns->user_ns->id);
+		close(arg.userns_fd);
+		close_safe(&arg.ns_fd);
+		return -1;
+	}
+
+	owner = ioctl(arg.ns_fd, NS_GET_USERNS);
+	if (owner < 0) {
+		pr_perror("Can't get the owner of %s namespace %u", ns->nd->str, ns->id);
+		ret = -1;
+	} else {
+		ret = same_ns(owner, arg.userns_fd) == 1 ? 0 : -1;
+		close(owner);
+		if (ret)
+			pr_err("The %s namespace %u is not owned by user namespace %u\n", ns->nd->str, ns->id,
+			       ns->user_ns->id);
+	}
+	close(arg.userns_fd);
+	if (ret) {
+		close(arg.ns_fd);
+		return -1;
+	}
+
+	return arg.ns_fd;
+}
+
+/*
+ * Make the pid namespace @ns, owned by a nested user namespace and nested in
+ * the pid namespace of the caller, the pid namespace for children of the
+ * caller. Its init is the next task the caller forks. The caller holds the
+ * last_pid lock, a helper with a free pid is forked here.
+ */
+int enter_pid_ns_in_userns(struct ns_id *ns)
+{
+	int fd, own, ret;
+
+	fd = create_ns_in_userns(ns, CLONE_NEWPID);
+	if (fd < 0)
+		return -1;
+
+	own = open_proc(PROC_SELF, "ns/pid");
+	if (own < 0) {
+		close(fd);
+		return -1;
+	}
+	ret = check_ns_parent(fd, own);
+	close(own);
+	/*
+	 * The init forked next has pid 1 like the caller may have: it must not
+	 * get the cached /proc/self of the caller.
+	 */
+	close_pid_proc();
+	if (ret != 1) {
+		pr_err("Pid namespace %u is not nested in the one of %d\n", ns->id, getpid());
+		close(fd);
+		return -1;
+	}
+
+	ret = setns(fd, CLONE_NEWPID);
+	if (ret)
+		pr_perror("Can't enter pid namespace %u", ns->id);
+	close(fd);
+
+	pr_info("Created pid namespace %u in user namespace %u\n", ns->id, ns->user_ns->id);
+	return ret;
 }

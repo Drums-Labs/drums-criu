@@ -1510,6 +1510,10 @@ static int prepare_pstree_kobj_ids(void)
 		if (rst_own_pid(item) != INIT_PID)
 			rsti(item)->clone_flags &= ~CLONE_NEWPID;
 
+		/* The parent enters the pid namespace before the fork */
+		if (parent && rst_init_of_userns_pidns(item))
+			rsti(item)->clone_flags &= ~CLONE_NEWPID;
+
 		cflags &= CLONE_ALLNS;
 
 		if (rst_in_pid_for_children(item)) {
