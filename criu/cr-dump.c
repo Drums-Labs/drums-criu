@@ -788,6 +788,8 @@ int dump_thread_core(int pid, CoreEntry *core, const struct parasite_dump_thread
 	return ret;
 }
 
+static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce);
+
 static int dump_task_core_all(struct parasite_ctl *ctl, struct pstree_item *item, const struct proc_pid_stat *stat,
 			      const struct cr_imgset *cr_imgset, const struct parasite_dump_misc *misc)
 {
@@ -830,6 +832,10 @@ static int dump_task_core_all(struct parasite_ctl *ctl, struct pstree_item *item
 	}
 
 	ret = parasite_dump_thread_leader_seized(ctl, pid, core);
+	if (ret)
+		goto err;
+
+	ret = dump_top_groups(item, core->thread_core->creds);
 	if (ret)
 		goto err;
 
@@ -1079,6 +1085,69 @@ static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
 	tc->has_zombie_user_ns_id = true;
 	tc->zombie_user_ns_id = dmpi(item)->zombie_userns_id;
 	ret = 0;
+out:
+	munmap(zc, sizeof(*zc));
+	return ret;
+}
+
+/*
+ * With --nested-pidns, the groups of a task of a nested user namespace as
+ * seen from the user namespace of the root task, read from /proc by a child
+ * of criu there (as for a zombie). The parasite sees a group that the user
+ * namespace of the task does not map as the overflow gid (Chrome keeps the
+ * groups of the user, and maps only its own gid), and restore sets them
+ * before the task enters its user namespace.
+ */
+static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
+{
+	struct zombie_creds *zc;
+	int fd, status, ret = -1;
+	pid_t pid;
+
+	if (!opts.nested_pidns || !item->ids || !root_item->ids ||
+	    item->ids->user_ns_id == root_item->ids->user_ns_id)
+		return 0;
+
+	zc = mmap(NULL, sizeof(*zc), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (zc == MAP_FAILED) {
+		pr_perror("Can't map a buffer");
+		return -1;
+	}
+
+	fd = open_proc(vpid(root_item), "ns/user");
+	if (fd < 0)
+		goto out;
+
+	pid = fork();
+	if (pid < 0) {
+		pr_perror("Can't fork");
+		close(fd);
+		goto out;
+	}
+	if (pid == 0) {
+		/* EINVAL: it is the user namespace of criu */
+		if (setns(fd, CLONE_NEWUSER) && errno != EINVAL) {
+			pr_perror("Can't enter the user namespace of the root task");
+			_exit(1);
+		}
+		_exit(parse_zombie_groups(item->pid->real, zc) ? 1 : 0);
+	}
+	close(fd);
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
+		pr_err("Can't read the groups of %d\n", item->pid->real);
+		goto out;
+	}
+
+	ret = 0;
+	if (!zc->n_groups)
+		goto out;
+	ce->top_groups = xmalloc(zc->n_groups * sizeof(uint32_t));
+	if (!ce->top_groups) {
+		ret = -1;
+		goto out;
+	}
+	memcpy(ce->top_groups, zc->groups, zc->n_groups * sizeof(uint32_t));
+	ce->n_top_groups = zc->n_groups;
 out:
 	munmap(zc, sizeof(*zc));
 	return ret;

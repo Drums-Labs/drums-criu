@@ -4074,9 +4074,11 @@ static int top_userns_gid(struct ns_id *ns, gid_t gid, gid_t *ret)
  * Set the groups of a task before it enters its nested user namespace, where
  * the restorer can't: in a user namespace with setgroups denied (or below
  * one), and for a task without groups (the restorer does not set an empty
- * list). They are set as seen from the user namespace of the root task, if
- * all of them are mapped there. The image has the overflow gid for a group
- * that is not mapped in the user namespace of the task, it is taken as is.
+ * list). They are set as seen from the user namespace of the root task: as
+ * dumped from there (top_groups), else translated, if all of them are
+ * mapped there. In groups, the image has the overflow gid for a group that
+ * is not mapped in the user namespace of the task, it is taken as is. The
+ * restorer then sees the groups it wants and does not set them.
  */
 static int restore_userns_groups(struct ns_id *userns, CredsEntry *ce)
 {
@@ -4087,6 +4089,13 @@ static int restore_userns_groups(struct ns_id *userns, CredsEntry *ce)
 
 	if (!ce)
 		return 0;
+
+	if (ce->n_top_groups) {
+		ret = setgroups(ce->n_top_groups, ce->top_groups);
+		if (ret)
+			pr_perror("Can't set the groups before entering user namespace %u", userns->id);
+		return ret;
+	}
 
 	for (ns = userns; ns->user.parent; ns = ns->user.parent)
 		if (!ns->user.e->setgroups_allowed)

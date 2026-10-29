@@ -27,4 +27,12 @@ message creds_entry {
 	optional uint32	no_new_privs	= 18;
 
 	repeated uint32 cap_amb = 19;
+
+	/*
+	 * With --nested-pidns, for the main thread of a task in a nested
+	 * user namespace: its groups as seen from the user namespace of the
+	 * root task. In groups, a group that the user namespace of the task
+	 * does not map is the overflow gid, which can't be set again.
+	 */
+	repeated uint32 top_groups = 20;
 }
