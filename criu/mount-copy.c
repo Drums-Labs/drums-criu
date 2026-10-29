@@ -875,8 +875,10 @@ static int mount_own_mounts(struct ns_id *ns)
 }
 
 /* Step 3: the propagation of every mount as dumped */
-static int set_propagation(struct ns_id *ns)
+static int set_propagation(struct ns_id *ns, struct ns_id *base)
 {
+	/* The copy made the shared mounts slaves */
+	bool slave_copies = ns->user_ns != base->user_ns;
 	struct mount_info *d, *p;
 
 	for (d = mnt_list(); d != NULL; d = d->next) {
@@ -906,21 +908,31 @@ static int set_propagation(struct ns_id *ns)
 			return -1;
 		}
 
-		/* A peer of a mount of the namespace restored before */
+		/*
+		 * A peer of a mount of the namespace restored before: the kernel
+		 * sets the group (and the master) of private mounts only.
+		 */
 		for (p = mnt_list(); p != d; p = p->next)
 			if (p->nsid == ns && p->shared_id == d->shared_id)
 				break;
 		if (p != d) {
-			if (sys_move_mount(p->rst_fd, "", d->rst_fd, "",
+			if (mount(NULL, path, NULL, MS_PRIVATE, NULL) ||
+			    sys_move_mount(p->rst_fd, "", d->rst_fd, "",
 					   MOVE_MOUNT_SET_GROUP | MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH))
 				goto err;
 			continue;
 		}
 
-		/* The first one of its group: a copy keeps its group, an own one gets a new one */
-		if (!d->copied || !d->master_id)
-			if (mount(NULL, path, NULL, MS_SHARED, NULL))
-				goto err;
+		/*
+		 * The first one of its group: a copy that is shared keeps its
+		 * group, a slave one keeps its master and gets a group, an own
+		 * one gets a new group. A copy into another user namespace is a
+		 * slave: with no master in the images, the namespace dropped it.
+		 */
+		if (d->copied && !d->master_id && slave_copies && mount(NULL, path, NULL, MS_PRIVATE, NULL))
+			goto err;
+		if (mount(NULL, path, NULL, MS_SHARED, NULL))
+			goto err;
 	}
 
 	return 0;
@@ -997,7 +1009,7 @@ static int build_copied_mnt_ns(struct ns_id *ns)
 	for (d = mnt_list(); d != NULL; d = d->next)
 		if (d->nsid == ns)
 			d->rst_fd = -1;
-	if (mount_own_mounts(ns) || set_propagation(ns))
+	if (mount_own_mounts(ns) || set_propagation(ns, base))
 		goto out;
 
 	rfd = open_proc(PROC_SELF, "root");
