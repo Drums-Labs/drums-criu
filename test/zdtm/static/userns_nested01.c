@@ -140,11 +140,12 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *   M1  init of P1, in UM (owner 0, "0 100000 65536"), in a mount
  *       namespace owned by UM with everything private, with a thread. It
  *       mounts a tmpfs on D/tmp with a file, a tmpfs on D/tmp/sub/in, a
- *       read-only bind of D/tmp/sub on D/bind, and proc of P1 on D/proc.
+ *       read-only bind of D/tmp/sub on D/bind, and proc of P1 on D/proc,
+ *       makes D/tmp shared and binds D/tmp/sub on D/bind2, a peer of it.
  *   M2  child of M1, init of P2, in UM2 nested in UM ("0 0 1000"), in a
  *       mount namespace owned by UM2 copied from the one of M1, with a
  *       slave of D/tmp. It mounts a tmpfs on D/tmp/x and proc of P2 on
- *       D/proc2.
+ *       D/proc2, and makes D/tmp shared too.
  * VARIANT 9 (userns_container01): a container in a container, with all of
  * the above together. The outer one is the init of P1, in UO (owner 0,
  * "0 100000 65536"), with net, mount, uts and ipc namespaces of its own
@@ -1510,6 +1511,8 @@ static void run_m2(void)
 	do_mount("tmpfs", MNT_DIR "/tmp/x", "tmpfs", 0, "size=1m");
 	write_str(MNT_DIR "/tmp/x/f", "m2-data");
 	do_mount("proc", MNT_DIR "/proc2", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	/* A slave that is shared too */
+	do_mount("none", MNT_DIR "/tmp", NULL, MS_SHARED, NULL);
 	serve(1, check_m2);
 }
 
@@ -1526,8 +1529,9 @@ static void run_m1(void)
 	do_mount(MNT_DIR "/tmp/sub", MNT_DIR "/bind", NULL, MS_BIND, NULL);
 	do_mount(NULL, MNT_DIR "/bind", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
 	do_mount("proc", MNT_DIR "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
-	/* M2 gets a slave of D/tmp */
+	/* M2 gets a slave of D/tmp, D/bind2 is a peer of it */
 	do_mount("none", MNT_DIR "/tmp", NULL, MS_SHARED, NULL);
+	do_mount(MNT_DIR "/tmp/sub", MNT_DIR "/bind2", NULL, MS_BIND, NULL);
 
 	clone_userns(0, "0 0 1000", "0 0 1000", 0, CLONE_NEWPID | CLONE_NEWNS, run_m2);
 	start_thread();
@@ -1536,7 +1540,8 @@ static void run_m1(void)
 
 static pid_t make_tree(void)
 {
-	const char *dirs[] = { MNT_DIR, MNT_DIR "/tmp", MNT_DIR "/bind", MNT_DIR "/proc", MNT_DIR "/proc2" };
+	const char *dirs[] = { MNT_DIR,		 MNT_DIR "/tmp",  MNT_DIR "/bind",
+			       MNT_DIR "/bind2", MNT_DIR "/proc", MNT_DIR "/proc2" };
 	size_t i;
 
 	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
