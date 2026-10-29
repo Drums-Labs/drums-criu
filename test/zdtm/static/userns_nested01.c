@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <net/if.h>
 #include <pthread.h>
 #include <sched.h>
@@ -54,6 +55,23 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *   K1  child of N1, same namespaces, own session
  *   N2  child of N1, in another net namespace owned by UN with lo up
  *
+ * VARIANT 4 (userns_zombie01): zombies and pid namespaces for children in a
+ * nested user namespace.
+ *   U1  init of P1, in UZ (owner 0, "0 100000 65536" and "0 200000 65536",
+ *       setgroups allow), with a thread
+ *   Z1  zombie child of U1 with uid 5, gid 7 and groups 3 4 (exit 3)
+ *   Z2  zombie child of U1 killed by SIGTERM
+ *   Z4  zombie child of U1 that unshared a user namespace with no maps
+ *   X1  child of U1 in UX nested in UZ ("0 1000 10", setgroups deny),
+ *       with a thread; Z3 its zombie child (exit 4)
+ *   S1  child of U1 that unshared PF (owned by UZ); I1 init of PF, G1 its
+ *       child
+ *   S2  child of U1 that unshared a pid namespace with no init
+ *   S3  child of U1 that entered PF with setns(); D1 its child in PF
+ *   C1  child of U1 in its own session, with a thread; G2 its child in its
+ *       own pgid
+ * After restore, U1 reaps Z1 and Z2 and tells the exit statuses.
+ *
  * T reads, for every task and thread: NSpid, NSpgid, NSsid, State, Uid, Gid
  * and Groups; for every task: uid_map, gid_map, setgroups, which user, pid
  * and net namespaces it shares with the others, the parent of its user
@@ -68,10 +86,17 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #elif VARIANT == 2
 #define NR_TASKS 8
 #define NR_READY 7
-#else
+#elif VARIANT == 3
 #define NR_TASKS 4
 #define NR_READY 3
+#elif VARIANT == 4
+#define NR_TASKS 15
+#define NR_READY 10
 #endif
+
+/* The tasks that answer requests of T after restore, see serve() */
+#define MAX_SRV 8
+static int cmd_pipe[MAX_SRV][2], res_pipe[MAX_SRV][2];
 
 static int ready_pipe[2];
 
@@ -113,6 +138,36 @@ static void ready_and_sleep(void)
 {
 	ready();
 	sleep_forever();
+}
+
+/* Tell T it is ready, then answer its requests with @fn */
+static void __attribute__((unused)) serve(int k, void (*fn)(char *buf, size_t size))
+{
+	char c, buf[1024];
+
+	ready();
+	while (1) {
+		if (read(cmd_pipe[k][0], &c, 1) != 1)
+			die("read");
+		memset(buf, 0, sizeof(buf));
+		fn(buf, sizeof(buf));
+		if (write(res_pipe[k][1], buf, strlen(buf) + 1) < 0)
+			die("write");
+	}
+}
+
+static int __attribute__((unused)) ask(int k, char *buf, size_t size)
+{
+	char c = 'q';
+	ssize_t n;
+
+	if (write(cmd_pipe[k][1], &c, 1) != 1)
+		return -1;
+	n = read(res_pipe[k][0], buf, size - 1);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	return 0;
 }
 
 static pid_t spawn(unsigned long flags)
@@ -323,7 +378,7 @@ static pid_t make_tree(void)
 {
 	return clone_userns(0, "0 100000 65536", "0 200000 65536", 0, CLONE_NEWPID, run_b1);
 }
-#else
+#elif VARIANT == 3
 static void run_n2(void)
 {
 	struct ifreq ifr = {};
@@ -361,6 +416,194 @@ static void run_n1(void)
 static pid_t make_tree(void)
 {
 	return clone_userns(0, "0 100000 65536", "0 100000 65536", 0, CLONE_NEWPID | CLONE_NEWNET, run_n1);
+}
+#elif VARIANT == 4
+static pid_t z1, z2;
+
+/* Wait until @pid is a zombie, without reaping it */
+static void wait_exited(pid_t pid)
+{
+	siginfo_t si;
+
+	if (waitid(P_PID, pid, &si, WEXITED | WNOWAIT))
+		die("waitid");
+}
+
+static void status_str(char *buf, size_t size, const char *name, int st)
+{
+	size_t len = strlen(buf);
+
+	if (WIFEXITED(st))
+		snprintf(buf + len, size - len, " %s exit %d", name, WEXITSTATUS(st));
+	else if (WIFSIGNALED(st))
+		snprintf(buf + len, size - len, " %s signal %d", name, WTERMSIG(st));
+	else
+		snprintf(buf + len, size - len, " %s status %x", name, st);
+}
+
+static void reap_zombies(char *buf, size_t size)
+{
+	int st1, st2;
+
+	if (waitpid(z1, &st1, 0) != z1 || waitpid(z2, &st2, 0) != z2) {
+		snprintf(buf, size, "waitpid: %s", strerror(errno));
+		return;
+	}
+	status_str(buf, size, "Z1", st1);
+	status_str(buf, size, "Z2", st2);
+}
+
+static void run_x1(void)
+{
+	pid_t z3 = fork();
+
+	if (z3 < 0)
+		die("fork");
+	if (z3 == 0)
+		_exit(4);
+	wait_exited(z3);
+	start_thread();
+	ready_and_sleep();
+}
+
+static void run_u1(void)
+{
+	gid_t groups[] = { 3, 4 };
+	int p[2];
+	pid_t pid, i1;
+
+	if (getpid() != 1)
+		die("U1 is not an init");
+	if (pipe(p))
+		die("pipe");
+	/* The uid change made U1 not dumpable, S3 needs /proc/<I1>/ns/pid */
+	if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+		die("PR_SET_DUMPABLE");
+
+	z1 = fork();
+	if (z1 < 0)
+		die("fork");
+	if (z1 == 0) {
+		if (setgroups(2, groups) || setresgid(7, 7, 7) || setresuid(5, 5, 5))
+			die("set ids");
+		_exit(3);
+	}
+	z2 = fork();
+	if (z2 < 0)
+		die("fork");
+	if (z2 == 0) {
+		/* zdtm has a handler for SIGTERM */
+		signal(SIGTERM, SIG_DFL);
+		kill(getpid(), SIGTERM);
+		_exit(1);
+	}
+	pid = fork();
+	if (pid < 0)
+		die("fork");
+	if (pid == 0) {
+		if (unshare(CLONE_NEWUSER))
+			die("unshare");
+		_exit(5);
+	}
+	wait_exited(z1);
+	wait_exited(z2);
+	wait_exited(pid);
+
+	clone_userns(0, "0 1000 10", "0 2000 10", 1, 0, run_x1);
+	fork_session(1, 1);
+
+	/* S1 */
+	pid = fork();
+	if (pid < 0)
+		die("fork");
+	if (pid == 0) {
+		if (unshare(CLONE_NEWPID))
+			die("unshare");
+		i1 = fork();
+		if (i1 < 0)
+			die("fork");
+		if (i1 == 0) {
+			pid_t g1;
+
+			if (getpid() != 1)
+				die("I1 is not an init");
+			g1 = fork();
+			if (g1 < 0)
+				die("fork");
+			if (g1 == 0)
+				ready_and_sleep();
+			i1 = proc_pid();
+			if (write(p[1], &i1, sizeof(i1)) != sizeof(i1))
+				die("write");
+			ready_and_sleep();
+		}
+		ready_and_sleep();
+	}
+	if (read(p[0], &i1, sizeof(i1)) != sizeof(i1))
+		die("read");
+
+	/* S2 */
+	pid = fork();
+	if (pid < 0)
+		die("fork");
+	if (pid == 0) {
+		if (unshare(CLONE_NEWPID))
+			die("unshare");
+		ready_and_sleep();
+	}
+
+	/* S3 */
+	pid = fork();
+	if (pid < 0)
+		die("fork");
+	if (pid == 0) {
+		char path[64];
+		int fd;
+
+		snprintf(path, sizeof(path), "/proc/%d/ns/pid", i1);
+		fd = open(path, O_RDONLY);
+		if (fd < 0 || setns(fd, CLONE_NEWPID))
+			die("setns");
+		close(fd);
+		pid = fork();
+		if (pid < 0)
+			die("fork");
+		if (pid == 0)
+			ready_and_sleep();
+		ready_and_sleep();
+	}
+
+	start_thread();
+	serve(0, reap_zombies);
+}
+
+static pid_t make_tree(void)
+{
+	return clone_userns(0, "0 100000 65536", "0 200000 65536", 0, CLONE_NEWPID, run_u1);
+}
+
+static int check_after(void)
+{
+	const char *want = " Z1 exit 3 Z2 signal 15";
+	char buf[1024];
+
+	if (ask(0, buf, sizeof(buf))) {
+		fail("U1 does not answer");
+		return -1;
+	}
+	test_msg("U1:%s\n", buf);
+	if (strcmp(buf, want)) {
+		fail("U1 reaped%s, expected%s", buf, want);
+		return -1;
+	}
+	return 0;
+}
+#endif
+
+#if VARIANT < 4
+static int check_after(void)
+{
+	return 0;
 }
 #endif
 
@@ -525,10 +768,43 @@ static int net_info(pid_t pid, char *out, size_t size)
 	return len;
 }
 
+static int is_zombie(pid_t pid)
+{
+	char path[64], buf[512], *p;
+	int fd, n;
+
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	p = strrchr(buf, ')');
+	return p && p[1] == ' ' && p[2] == 'Z';
+}
+
+/* The pid namespace for children: "-" if it has no init yet */
+static int __attribute__((unused)) pfc_info(pid_t pid, char *out, size_t size)
+{
+	char path[64];
+
+	snprintf(path, sizeof(path), "/proc/%d/ns/pid_for_children", pid);
+	if (access(path, F_OK) && errno == ENOENT)
+		return snprintf(out, size, " pid_for_children=-");
+	return ns_info(pid, "pid_for_children", 1, 1, out, size);
+}
+
 static int snap_ns(struct snap *s, pid_t pid)
 {
 	char out[2048];
-	int len, l;
+	int len, l, zombie;
+
+	zombie = is_zombie(pid);
+	if (zombie < 0)
+		return -1;
 
 	len = snprintf(out, sizeof(out), "%d ns:", pid);
 	if ((l = ns_info(pid, "user", 0, 1, out + len, sizeof(out) - len)) < 0)
@@ -537,12 +813,23 @@ static int snap_ns(struct snap *s, pid_t pid)
 	if ((l = ns_info(pid, "pid", 1, 1, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
+	/* A zombie has no other namespace links */
+	if (zombie) {
+		len += snprintf(out + len, sizeof(out) - len, " zombie");
+		goto maps;
+	}
+#if VARIANT >= 4
+	if ((l = pfc_info(pid, out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
+#endif
 	if ((l = ns_info(pid, "net", 1, 0, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
 	if ((l = net_info(pid, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
+maps:
 	if ((l = read_file_line(pid, "uid_map", out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
@@ -620,7 +907,8 @@ static int snap_thread(struct snap *s, pid_t pid, pid_t tid, int with_state)
 		 */
 		if (!strncmp(line, "NSpid:", 6) || !strncmp(line, "NSpgid:", 7) || !strncmp(line, "NSsid:", 6) ||
 		    !strncmp(line, "Uid:", 4) || !strncmp(line, "Gid:", 4) ||
-		    (with_state && (!strncmp(line, "State:", 6) || !strncmp(line, "Groups:", 7)))) {
+		    (with_state && (!strncmp(line, "State:", 6) || !strncmp(line, "Groups:", 7))) ||
+		    (with_state && VARIANT >= 4 && !strncmp(line, "Cap", 3))) {
 			line[strcspn(line, "\n")] = 0;
 			len += snprintf(out + len, sizeof(out) - len, " [%s]", line);
 		}
@@ -703,6 +991,12 @@ int main(int argc, char **argv)
 		pr_perror("pipe");
 		return 1;
 	}
+	for (i = 0; i < MAX_SRV; i++) {
+		if (pipe(cmd_pipe[i]) || pipe(res_pipe[i])) {
+			pr_perror("pipe");
+			return 1;
+		}
+	}
 
 	top = make_tree();
 	close(ready_pipe[1]);
@@ -738,6 +1032,11 @@ int main(int argc, char **argv)
 	if (strcmp(before.buf, after.buf)) {
 		print_snap("after", &after);
 		fail("The tree or its namespaces changed");
+		kill(top, SIGKILL);
+		return 1;
+	}
+
+	if (check_after()) {
 		kill(top, SIGKILL);
 		return 1;
 	}

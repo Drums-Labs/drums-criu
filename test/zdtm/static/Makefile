@@ -204,6 +204,7 @@ TST_NOFILE	:=				\
 		userns_nested01			\
 		userns_nested02			\
 		userns_netns01			\
+		userns_zombie01			\
 		session02			\
 		session03			\
 		socket-ext			\
@@ -673,6 +674,8 @@ userns_nested02:	CFLAGS += -DVARIANT=2
 userns_nested02:	LDLIBS += -pthread
 userns_netns01:		CFLAGS += -DVARIANT=3
 userns_netns01:		LDLIBS += -pthread
+userns_zombie01:	CFLAGS += -DVARIANT=4
+userns_zombie01:	LDLIBS += -pthread
 rlimits01:		LDLIBS += -pthread
 pthread00-pac:		CFLAGS += ${PAC_CFLAGS}
 pthread00-pac:		LDLIBS += -pthread
