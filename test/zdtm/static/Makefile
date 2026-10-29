@@ -404,6 +404,7 @@ TST_FILE	=				\
 		file_locks06			\
 		file_locks07			\
 		file_locks08			\
+		file_locks09			\
 		netns-nf			\
 		netns-nft			\
 		netns-nft-ipt			\
