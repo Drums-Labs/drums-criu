@@ -431,7 +431,7 @@ static int __collect_child_pids(struct pstree_item *p, int state, unsigned int *
 			return -1;
 
 		(*n)++;
-		*child = vpid(pi);
+		*child = rst_pid_at(pi, rst_pidns_level(current));
 	}
 
 	return 0;
@@ -772,7 +772,7 @@ static int wait_on_helpers_zombies(void)
 	struct pstree_item *pi;
 
 	list_for_each_entry(pi, &current->children, sibling) {
-		pid_t pid = vpid(pi);
+		pid_t pid = rst_pid_at(pi, rst_pidns_level(current));
 		int status;
 
 		switch (pi->pid->state) {
@@ -829,7 +829,7 @@ static int restore_one_zombie(CoreEntry *core)
 			signr = SIGABRT;
 		}
 
-		if (kill(vpid(current), signr) < 0)
+		if (kill(rst_own_pid(current), signr) < 0)
 			pr_perror("Can't kill myself, will just exit");
 
 		exit_code = 0;
@@ -1101,6 +1101,9 @@ static inline int fork_with_pid(struct pstree_item *item)
 	struct cr_clone_arg ca;
 	struct ns_id *pid_ns = NULL;
 	bool external_pidns = false;
+	pid_t set_tid[MAX_PID_NS_LEVELS];
+	int nr_set_tid = 0;
+	bool locked = false;
 	int ret = -1;
 	pid_t pid = vpid(item);
 
@@ -1192,8 +1195,21 @@ static inline int fork_with_pid(struct pstree_item *item)
 
 	pr_info("Forking task with %d pid (flags 0x%lx)\n", pid, ca.clone_flags);
 
+	if (rsti(item)->nr_ns_levels) {
+		/*
+		 * A task in a nested pid namespace: set its pid at every level
+		 * from the one of the root task down, the levels its creator
+		 * (the parent) is in and, for the init of a new namespace, 1 in
+		 * it. check_nested_pidns_task() made sure clone3() can do it.
+		 */
+		BUG_ON(!kdat.has_clone3_set_tid);
+		nr_set_tid = rst_set_tid(item, -1, set_tid);
+		pr_info("\tpid %d at %d pid namespace level(s)\n", set_tid[0], nr_set_tid);
+	}
+
 	if (!(ca.clone_flags & CLONE_NEWPID)) {
 		lock_last_pid();
+		locked = true;
 
 		if (!kdat.has_clone3_set_tid) {
 			if (external_pidns) {
@@ -1214,17 +1230,28 @@ static inline int fork_with_pid(struct pstree_item *item)
 		}
 	} else {
 		if (!external_pidns) {
-			if (pid != INIT_PID) {
-				pr_err("First PID in a PID namespace needs to be %d and not %d\n", pid, INIT_PID);
+			if (rst_own_pid(item) != INIT_PID) {
+				pr_err("First PID in a PID namespace needs to be %d and not %d\n", rst_own_pid(item),
+				       INIT_PID);
 				return -1;
 			}
+		}
+
+		/* Other tasks may be forking in the parent pid namespace */
+		if (nr_set_tid) {
+			lock_last_pid();
+			locked = true;
 		}
 	}
 
 	if (tmpl_child)
 		tmpl_before_fork(item);
 
-	if (kdat.has_clone3_set_tid) {
+	if (nr_set_tid) {
+		ret = clone3_with_pids_noasan(restore_task_with_children, &ca,
+					      (ca.clone_flags & ~(CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWTIME)),
+					      SIGCHLD, set_tid, nr_set_tid);
+	} else if (kdat.has_clone3_set_tid) {
 		ret = clone3_with_pid_noasan(restore_task_with_children, &ca,
 					     (ca.clone_flags & ~(CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWTIME)),
 					     SIGCHLD, pid);
@@ -1268,7 +1295,7 @@ static inline int fork_with_pid(struct pstree_item *item)
 	arch_shstk_unlock(item, ca.core, ret);
 
 err_unlock:
-	if (!(ca.clone_flags & CLONE_NEWPID))
+	if (locked)
 		unlock_last_pid();
 
 	if (ca.core)
@@ -1386,16 +1413,21 @@ static void restore_sid(void)
 	 * we can call setpgid() on custom values.
 	 */
 
+	/*
+	 * setsid() and getsid() work with the ids in the own pid namespace of
+	 * the task, which differ from the ones in the images (in the pid
+	 * namespace of the root task) for tasks in nested pid namespaces.
+	 */
 	if (vpid(current) == current->sid) {
 		pr_info("Restoring %d to %d sid\n", vpid(current), current->sid);
 		sid = setsid();
-		if (sid != current->sid) {
+		if (sid != rst_own_sid(current)) {
 			pr_perror("Can't restore sid (%d)", sid);
 			exit(1);
 		}
 	} else {
 		sid = getsid(0);
-		if (sid != current->sid) {
+		if (sid != rst_own_sid(current)) {
 			/* Skip the root task if it's not init */
 			if (current == root_item && vpid(root_item) != INIT_PID)
 				return;
@@ -1421,8 +1453,9 @@ static void restore_pgid(void)
 
 	pr_info("Restoring %d to %d pgid\n", vpid(current), my_pgid);
 
+	/* getpgrp() and setpgid() take the ids in the own pid namespace */
 	pgid = getpgrp();
-	if (my_pgid == pgid)
+	if (rst_own_pgid(current) == pgid)
 		return;
 
 	if (my_pgid != vpid(current)) {
@@ -1442,7 +1475,7 @@ static void restore_pgid(void)
 	}
 
 	pr_info("\twill call setpgid, mine pgid is %d\n", pgid);
-	if (setpgid(0, my_pgid) != 0) {
+	if (setpgid(0, rst_own_pgid(current)) != 0) {
 		pr_perror("Can't restore pgid (%d/%d->%d)", vpid(current), pgid, current->pgid);
 		exit(1);
 	}
@@ -1510,7 +1543,7 @@ static int create_children_and_session(void)
 		if (!restore_before_setsid(child))
 			continue;
 
-		BUG_ON(child->born_sid != -1 && getsid(0) != child->born_sid);
+		BUG_ON(child->born_sid != -1 && !rsti(current)->nr_ns_levels && getsid(0) != child->born_sid);
 
 		ret = fork_with_pid(child);
 		if (ret < 0)
@@ -1566,8 +1599,8 @@ static int __restore_task_with_children(void *_arg)
 	}
 
 	pid = getpid();
-	if (vpid(current) != pid) {
-		pr_err("Pid %d do not match expected %d\n", pid, vpid(current));
+	if (rst_own_pid(current) != pid) {
+		pr_err("Pid %d do not match expected %d\n", pid, rst_own_pid(current));
 		set_task_cr_err(EEXIST);
 		goto err;
 	}
@@ -3557,14 +3590,16 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 		k_rtsigset_t *blkset = NULL;
 
 #endif
-		thread_args[i].pid = current->threads[i].ns[0].virt;
+		/* The restorer works with the tids in the own pid namespace */
+		thread_args[i].pid = rst_tid_at(current, i, rst_pidns_level(current));
+		thread_args[i].nr_set_tid = rst_set_tid(current, i, thread_args[i].set_tid);
 		thread_args[i].siginfo_n = siginfo_priv_nr[i];
 		thread_args[i].siginfo = task_args->siginfo;
 		thread_args[i].siginfo += siginfo_n;
 		siginfo_n += thread_args[i].siginfo_n;
 
 		/* skip self */
-		if (thread_args[i].pid == pid) {
+		if (thread_args[i].pid == rst_own_pid(current)) {
 			task_args->t = thread_args + i;
 			tcore = core;
 #ifdef CONFIG_MIPS
@@ -3585,7 +3620,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 			}
 		}
 
-		if ((tcore->tc || tcore->ids) && thread_args[i].pid != pid) {
+		if ((tcore->tc || tcore->ids) && thread_args[i].pid != rst_own_pid(current)) {
 			pr_err("Thread has optional fields present %d\n", thread_args[i].pid);
 			ret = -1;
 		}

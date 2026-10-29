@@ -98,6 +98,9 @@ struct thread_restore_args {
 	struct restore_mem_zone *mz;
 
 	int pid;
+	/* The tid at every pid namespace level, innermost first, for clone3() */
+	int nr_set_tid;
+	pid_t set_tid[MAX_PID_NS_LEVELS];
 	UserRegsEntry gpregs;
 	u64 clear_tid_addr;
 

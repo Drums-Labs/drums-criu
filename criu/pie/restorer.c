@@ -2727,6 +2727,11 @@ __visible long __export_restore_task(struct task_restore_args *args)
 		long parent_tid;
 		int i, fd = -1;
 
+		if (thread_args[0].nr_set_tid > 1 && !args->has_clone3_set_tid) {
+			pr_err("Threads in nested pid namespaces need clone3() with set_tid\n");
+			goto core_restore_end;
+		}
+
 		if (!args->has_clone3_set_tid) {
 			/* One level pid ns hierarhy */
 			fd = sys_openat(args->proc_fd, LAST_PID_PATH, O_RDWR, 0);
@@ -2748,9 +2753,14 @@ __visible long __export_restore_task(struct task_restore_args *args)
 			if (args->has_clone3_set_tid) {
 				struct _clone_args c_args = {};
 				thread_pid = thread_args[i].pid;
-				c_args.set_tid = ptr_to_u64(&thread_pid);
+				if (thread_args[i].nr_set_tid > 1) {
+					c_args.set_tid = ptr_to_u64(thread_args[i].set_tid);
+					c_args.set_tid_size = thread_args[i].nr_set_tid;
+				} else {
+					c_args.set_tid = ptr_to_u64(&thread_pid);
+					c_args.set_tid_size = 1;
+				}
 				c_args.flags = clone_flags;
-				c_args.set_tid_size = 1;
 				/* The kernel does stack + stack_size. */
 				c_args.stack = new_sp - RESTORE_STACK_SIZE;
 				c_args.stack_size = RESTORE_STACK_SIZE;
