@@ -2292,6 +2292,18 @@ static int check_pid_for_children(struct pstree_item *item)
  * namespace for children without an init is kept too. Run after
  * collect_pstree_ids().
  */
+/* On dump, a task is in a net namespace other than the one of the root task */
+bool has_nested_net_ns(void)
+{
+	struct ns_id *ns;
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next)
+		if (ns->nd == &net_ns_desc && ns->type == NS_OTHER)
+			return true;
+
+	return false;
+}
+
 int collect_nested_pid_namespaces(void)
 {
 	int root_levels = dmpi(root_item)->nr_ns_levels;
