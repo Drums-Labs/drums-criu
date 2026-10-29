@@ -1925,6 +1925,58 @@ static int read_pid_ns_img(void)
 	return 0;
 }
 
+/*
+ * Read the tree of pid namespaces nested below the one of the root task
+ * (dumped with --nested-pidns) into the pid namespaces of the tasks.
+ */
+int read_nested_pid_ns_img(void)
+{
+	struct ns_id *ns;
+	PidnsEntry *e;
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next) {
+		struct cr_img *img;
+		int ret;
+
+		if (ns->nd != &pid_ns_desc)
+			continue;
+
+		img = open_image(CR_FD_PIDNS, O_RSTR, ns->id);
+		if (!img)
+			return -1;
+
+		ret = pb_read_one_eof(img, &e, PB_PIDNS);
+		close_image(img);
+		if (ret < 0) {
+			pr_err("Can not read pidns object\n");
+			return -1;
+		}
+		if (ret == 0)
+			continue;
+
+		if (e->has_init_pid) {
+			if (!e->has_parent_id || !e->has_level || !e->init_pid || !e->level || e->ext_key) {
+				pr_err("Bad nested pid namespace %u in the images\n", ns->id);
+				pidns_entry__free_unpacked(e, NULL);
+				return -1;
+			}
+			ns->pid.parent = lookup_ns_by_id(e->parent_id, &pid_ns_desc);
+			if (!ns->pid.parent) {
+				pr_err("No parent pid namespace %u for %u\n", e->parent_id, ns->id);
+				pidns_entry__free_unpacked(e, NULL);
+				return -1;
+			}
+			ns->pid.init_pid = e->init_pid;
+			ns->pid.level = e->level;
+			pr_info("Nested pid namespace %u: parent %u, init %d, level %u\n", ns->id, e->parent_id,
+				e->init_pid, e->level);
+		}
+		pidns_entry__free_unpacked(e, NULL);
+	}
+
+	return 0;
+}
+
 int prepare_namespace_before_tasks(void)
 {
 	if (start_usernsd())

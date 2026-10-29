@@ -14,6 +14,7 @@
 #include "mount.h"
 #include "dump.h"
 #include "util.h"
+#include "kerndat.h"
 #include "net.h"
 
 #include "protobuf.h"
@@ -271,6 +272,92 @@ int init_pstree_helper(struct pstree_item *ret)
 	INIT_LIST_HEAD(&rsti(ret)->fds);
 	task_entries->nr_helpers++;
 	return 0;
+}
+
+static bool nested_pidns_images;
+
+bool rst_has_nested_pidns(void)
+{
+	return nested_pidns_images;
+}
+
+/* How many pid namespace levels @item is below the pid namespace of the root task */
+int rst_pidns_level(struct pstree_item *item)
+{
+	struct rst_info *ri = rsti(item);
+
+	return ri->nr_ns_levels ? ri->nr_ns_levels - 1 : 0;
+}
+
+/*
+ * The pid of @item in the pid namespace at @level, as seen by the tasks of
+ * that namespace. Level 0 is the pid namespace of the root task.
+ */
+pid_t rst_pid_at(struct pstree_item *item, int level)
+{
+	struct rst_info *ri = rsti(item);
+
+	if (!ri->nr_ns_levels) {
+		BUG_ON(level);
+		return vpid(item);
+	}
+
+	BUG_ON(level >= ri->nr_ns_levels);
+	return ri->ns_pid[level];
+}
+
+/* The same for the thread @thread of @item */
+pid_t rst_tid_at(struct pstree_item *item, int thread, int level)
+{
+	struct rst_info *ri = rsti(item);
+
+	if (!ri->nr_ns_levels) {
+		BUG_ON(level);
+		return item->threads[thread].ns[0].virt;
+	}
+
+	BUG_ON(level >= ri->nr_ns_levels);
+	if (!ri->thread_ns_pid) {
+		/* Only single threaded tasks come without thread levels */
+		BUG_ON(thread);
+		return ri->ns_pid[level];
+	}
+
+	return ri->thread_ns_pid[thread * ri->nr_ns_levels + level];
+}
+
+/* The ids of @item in its own pid namespace: what getpid(), getpgrp() and getsid() return */
+pid_t rst_own_pid(struct pstree_item *item)
+{
+	return rst_pid_at(item, rst_pidns_level(item));
+}
+
+pid_t rst_own_pgid(struct pstree_item *item)
+{
+	struct rst_info *ri = rsti(item);
+
+	return ri->nr_ns_levels ? ri->ns_pgid[ri->nr_ns_levels - 1] : item->pgid;
+}
+
+pid_t rst_own_sid(struct pstree_item *item)
+{
+	struct rst_info *ri = rsti(item);
+
+	return ri->nr_ns_levels ? ri->ns_sid[ri->nr_ns_levels - 1] : item->sid;
+}
+
+/*
+ * Fill @set_tid for clone3() with the tid of the thread @thread of @item at
+ * every level, innermost first, and return how many there are.
+ */
+int rst_set_tid(struct pstree_item *item, int thread, pid_t *set_tid)
+{
+	int i, nr = rst_pidns_level(item) + 1;
+
+	for (i = 0; i < nr; i++)
+		set_tid[i] = thread < 0 ? rst_pid_at(item, nr - 1 - i) : rst_tid_at(item, thread, nr - 1 - i);
+
+	return nr;
 }
 
 bool has_children(struct pstree_item *item)
@@ -750,6 +837,65 @@ static int read_pstree_ids(struct pstree_item *pi)
 }
 
 /*
+ * Keep the ids of a task at every pid namespace level, if it is in a pid
+ * namespace nested below the one of the root task.
+ */
+static int read_pstree_ns_ids(struct pstree_item *pi, PstreeEntry *e)
+{
+	struct rst_info *ri = rsti(pi);
+	int nr = e->n_ns_pid, i, j;
+	pid_t *ids;
+
+	if (nr <= 1) {
+		if (nr == 1 && e->ns_pid[0] != e->pid) {
+			pr_err("Task %d has pid %d in its pid namespace levels\n", e->pid, e->ns_pid[0]);
+			return -1;
+		}
+		return 0;
+	}
+
+	if (nr > MAX_PID_NS_LEVELS || e->ns_pid[0] != e->pid || e->n_ns_pgid != nr || e->n_ns_sid != nr ||
+	    e->ns_pgid[0] != e->pgid || e->ns_sid[0] != e->sid ||
+	    (e->n_ns_threads != e->n_threads && (e->n_ns_threads || e->n_threads > 1))) {
+		pr_err("Bad pid namespace levels for %d\n", e->pid);
+		return -1;
+	}
+
+	ids = xmalloc((3 + e->n_ns_threads) * nr * sizeof(*ids));
+	if (!ids)
+		return -1;
+
+	ri->nr_ns_levels = nr;
+	ri->ns_pid = ids;
+	ri->ns_pgid = ids + nr;
+	ri->ns_sid = ids + 2 * nr;
+	for (i = 0; i < nr; i++) {
+		ri->ns_pid[i] = e->ns_pid[i];
+		ri->ns_pgid[i] = e->ns_pgid[i];
+		ri->ns_sid[i] = e->ns_sid[i];
+	}
+
+	if (e->n_ns_threads) {
+		ri->thread_ns_pid = ids + 3 * nr;
+		for (i = 0; i < e->n_ns_threads; i++) {
+			PstreeNsIds *t = e->ns_threads[i];
+
+			if (t->n_id != nr || t->id[0] != e->threads[i]) {
+				pr_err("Bad pid namespace levels for thread %d of %d\n", e->threads[i], e->pid);
+				return -1;
+			}
+			for (j = 0; j < nr; j++)
+				ri->thread_ns_pid[i * nr + j] = t->id[j];
+		}
+	}
+
+	nested_pidns_images = true;
+	pr_info("Task %d: %d pid namespace level(s) below the one of the root task, pid %d there\n", e->pid, nr - 1,
+		ri->ns_pid[nr - 1]);
+	return 0;
+}
+
+/*
  * Returns <0 on error, 0 on eof and >0 on successful read
  */
 static int read_one_pstree_item(struct cr_img *img, pid_t *pid_max)
@@ -836,6 +982,9 @@ static int read_one_pstree_item(struct cr_img *img, pid_t *pid_max)
 		}
 	}
 
+	if (read_pstree_ns_ids(pi, e))
+		goto err;
+
 	task_entries->nr_threads += e->n_threads;
 	task_entries->nr_tasks++;
 
@@ -895,6 +1044,42 @@ static int get_free_pid(void)
 	return -1;
 }
 
+/*
+ * A helper for the dead leader of the process group of @item, which is in a
+ * nested pid namespace. The helper is a child of @item, in its pid namespace,
+ * with the pgid as pid at every level.
+ */
+static int init_nested_pgid_helper(struct pstree_item *helper, struct pstree_item *item)
+{
+	struct rst_info *ri = rsti(item), *hi = rsti(helper);
+	int i, nr = ri->nr_ns_levels;
+	pid_t *ids;
+
+	for (i = 0; i < nr; i++) {
+		if (!ri->ns_pgid[i]) {
+			pr_err("Can't restore pgid %d of %d: its leader is not in its pid namespace\n", item->pgid,
+			       vpid(item));
+			return -1;
+		}
+	}
+
+	ids = xmalloc(3 * nr * sizeof(*ids));
+	if (!ids)
+		return -1;
+
+	hi->nr_ns_levels = nr;
+	hi->ns_pid = ids;
+	hi->ns_pgid = ids + nr;
+	hi->ns_sid = ids + 2 * nr;
+	for (i = 0; i < nr; i++) {
+		hi->ns_pid[i] = ri->ns_pgid[i];
+		hi->ns_pgid[i] = ri->ns_pgid[i];
+		hi->ns_sid[i] = ri->ns_sid[i];
+	}
+	hi->thread_ns_pid = NULL;
+	return 0;
+}
+
 static int prepare_pstree_ids(pid_t pid)
 {
 	struct pstree_item *item, *child, *helper, *tmp;
@@ -923,6 +1108,12 @@ static int prepare_pstree_ids(pid_t pid)
 		BUG_ON(leader == NULL);
 		if (leader->pid->state != TASK_UNDEF) {
 			pid_t helper_pid;
+
+			if (rsti(leader)->nr_ns_levels) {
+				pr_err("Can't restore sid %d of %d: its leader is in a nested pid namespace\n", item->sid,
+				       vpid(item));
+				return -1;
+			}
 
 			helper_pid = get_free_pid();
 			if (helper_pid < 0)
@@ -1043,6 +1234,8 @@ static int prepare_pstree_ids(pid_t pid)
 		helper->pid->ns[0].virt = item->pgid;
 		helper->parent = item;
 		helper->ids = item->ids;
+		if (rsti(item)->nr_ns_levels && init_nested_pgid_helper(helper, item))
+			return -1;
 		if (init_pstree_helper(helper)) {
 			pr_err("Can't init helper\n");
 			return -1;
@@ -1080,9 +1273,64 @@ static unsigned long get_clone_mask(TaskKobjIdsEntry *i, TaskKobjIdsEntry *p)
 	return mask;
 }
 
+/*
+ * A task is in the pid namespace of its parent, or it is the init of a pid
+ * namespace nested in the one of its parent (@newpid), which the images
+ * describe.
+ */
+static int check_nested_pidns_task(struct pstree_item *item, unsigned long newpid)
+{
+	struct pstree_item *parent = item->parent;
+	int level = rst_pidns_level(item);
+	struct ns_id *ns;
+
+	if (!newpid) {
+		if (level != rst_pidns_level(parent)) {
+			pr_err("Task %d is %d pid namespace levels below the root task, its parent %d is %d\n",
+			       vpid(item), level, vpid(parent), rst_pidns_level(parent));
+			return -1;
+		}
+		return 0;
+	}
+
+	if (!level) /* The root task is the init of its pid namespace */
+		return 0;
+
+	ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+	if (!ns || !ns->pid.init_pid) {
+		pr_err("No nested pid namespace in the images for %d\n", vpid(item));
+		return -1;
+	}
+
+	if (ns->pid.init_pid != vpid(item) || rst_own_pid(item) != INIT_PID) {
+		pr_err("Task %d (pid %d in its pid namespace) is not the init %d of pid namespace %u\n", vpid(item),
+		       rst_own_pid(item), ns->pid.init_pid, ns->id);
+		return -1;
+	}
+
+	if (!ns->pid.parent || ns->pid.parent->id != parent->ids->pid_ns_id || ns->pid.level != level ||
+	    rst_pidns_level(parent) + 1 != level) {
+		pr_err("Pid namespace %u of %d is not nested in the one of its parent %d\n", ns->id, vpid(item),
+		       vpid(parent));
+		return -1;
+	}
+
+	if (!kdat.has_clone3_set_tid) {
+		pr_err("Nested pid namespaces need clone3() with set_tid\n");
+		return -1;
+	}
+
+	pr_info("Task %d will create pid namespace %u, %d level(s) below the one of the root task\n", vpid(item),
+		ns->id, level);
+	return 0;
+}
+
 static int prepare_pstree_kobj_ids(void)
 {
 	struct pstree_item *item;
+
+	if (rst_has_nested_pidns() && read_nested_pid_ns_img())
+		return -1;
 
 	/* Find a process with minimal pid for shared fd tables */
 	for_each_pstree_item(item) {
@@ -1097,6 +1345,9 @@ static int prepare_pstree_kobj_ids(void)
 				return -1;
 			}
 
+			/* A zombie, it is in the pid namespace of its parent */
+			if (check_nested_pidns_task(item, 0))
+				return -1;
 			continue;
 		}
 
@@ -1152,15 +1403,18 @@ static int prepare_pstree_kobj_ids(void)
 		/**
 		 * Only child reaper can clone with CLONE_NEWPID
 		 */
-		if (vpid(item) != INIT_PID)
+		if (rst_own_pid(item) != INIT_PID)
 			rsti(item)->clone_flags &= ~CLONE_NEWPID;
 
 		cflags &= CLONE_ALLNS;
 
+		if (parent && check_nested_pidns_task(item, cflags & CLONE_NEWPID))
+			return -1;
+
 		if (item == root_item) {
 			pr_info("Will restore in %lx namespaces\n", cflags);
 			root_ns_mask = cflags;
-		} else if (cflags & ~(root_ns_mask & CLONE_SUBNS)) {
+		} else if (cflags & ~((root_ns_mask & CLONE_SUBNS) | (rst_pidns_level(item) ? CLONE_NEWPID : 0))) {
 			/*
 			 * Namespaces from CLONE_SUBNS can be nested, but in
 			 * this case nobody can't share external namespaces of

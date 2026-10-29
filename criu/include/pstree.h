@@ -107,6 +107,14 @@ static inline bool task_alive(struct pstree_item *i)
 }
 
 extern void free_pstree(struct pstree_item *root_item);
+extern int rst_pidns_level(struct pstree_item *item);
+extern pid_t rst_pid_at(struct pstree_item *item, int level);
+extern pid_t rst_tid_at(struct pstree_item *item, int thread, int level);
+extern pid_t rst_own_pid(struct pstree_item *item);
+extern pid_t rst_own_pgid(struct pstree_item *item);
+extern pid_t rst_own_sid(struct pstree_item *item);
+extern int rst_set_tid(struct pstree_item *item, int thread, pid_t *set_tid);
+extern bool rst_has_nested_pidns(void);
 extern int dump_set_root_pidns_ids(struct pstree_item *item);
 extern int dump_set_root_pidns_tid(struct pstree_item *item, int i);
 extern struct pstree_item *__alloc_pstree_item(bool rst);

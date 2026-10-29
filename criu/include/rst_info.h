@@ -94,6 +94,19 @@ struct rst_info {
 	u64 fsize_rlim_cur;
 	u64 fsize_rlim_max;
 
+	/*
+	 * The ids of a task in a nested pid namespace at every pid namespace
+	 * level, from the one of the root task down, as in the pstree image:
+	 * nr_ns_levels ids in ns_pid, ns_pgid and ns_sid, and nr_threads *
+	 * nr_ns_levels ids in thread_ns_pid. nr_ns_levels is 0 for the tasks
+	 * in the pid namespace of the root task, which have one level only.
+	 */
+	int nr_ns_levels;
+	pid_t *ns_pid;
+	pid_t *ns_pgid;
+	pid_t *ns_sid;
+	pid_t *thread_ns_pid;
+
 	futex_t shstk_enable;
 	futex_t shstk_unlock;
 
