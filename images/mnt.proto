@@ -73,4 +73,14 @@ message mnt_entry {
 	 * user namespace, with the ids as seen there.
 	 */
 	optional uint32		sb_user_ns_id		= 20;
+
+	/*
+	 * A nested mount namespace dumped with --nested-pidns while the root
+	 * task is in the one of criu is a copy of its base, the mount
+	 * namespace of criu (base_mnt_ns_id 0, on its root mount) or a nested
+	 * one. copied is set on its mounts that are copies of mounts of the
+	 * base, the others are its own.
+	 */
+	optional bool		copied			= 21;
+	optional uint32		base_mnt_ns_id		= 22;
 }
