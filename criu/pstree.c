@@ -1433,6 +1433,9 @@ static int prepare_pstree_kobj_ids(void)
 	if (rst_has_nested_pidns() && read_nested_pid_ns_img())
 		return -1;
 
+	if (read_userns_tree())
+		return -1;
+
 	/* Find a process with minimal pid for shared fd tables */
 	for_each_pstree_item(item) {
 		struct pstree_item *parent = item->parent;

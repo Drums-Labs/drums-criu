@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <stdio.h>
+#include <dirent.h>
 
 #include "page.h"
 #include "rst-malloc.h"
@@ -353,6 +354,10 @@ static struct ns_id *rst_new_ns_id(unsigned int id, pid_t pid, struct ns_desc *n
 		nsid->type = type;
 		nsid_add(nsid, nd, id, pid);
 		nsid->ns_populated = false;
+		nsid->user_ns = NULL;
+
+		if (nd == &user_ns_desc)
+			memset(&nsid->user, 0, sizeof(nsid->user));
 
 		if (nd == &net_ns_desc) {
 			INIT_LIST_HEAD(&nsid->net.ids);
@@ -2993,4 +2998,205 @@ out:
 	for (n = userns_tree; n != NULL; n = n->next)
 		close_safe(&n->fd);
 	return ret;
+}
+
+/*
+ * Restore of the tree of user namespaces (the images of --nested-pidns).
+ *
+ * Before it forks the tasks, criu creates every user namespace nested below
+ * the one of the root task, parents first. A helper in the parent user
+ * namespace creates it with the euid of the owner, and criu writes setgroups,
+ * uid_map and gid_map from the parent. The namespaces are kept in fdstore.
+ *
+ * The images have no gid for the owner, the kernel shows it nowhere. The
+ * helper has gid 0 of the parent user namespace if that is mapped there, else
+ * the gid of criu. The kernel checks only the owner uid (for the capabilities
+ * of the parent in the namespace and for the maps of an unprivileged owner).
+ *
+ * The tasks are all forked in the user namespace of the root task: clone3()
+ * with set_tid needs CAP_SYS_ADMIN over the owner of every pid namespace level
+ * it sets, and a task in a nested user namespace has no capability over the
+ * levels above it. A pid namespace owned by a nested user namespace is
+ * created by a helper inside that user namespace with unshare(), the parent
+ * of its init enters it with setns() and forks the init with set_tid. Each
+ * task enters its user namespace at the end of its restore in criu, before
+ * the restorer runs.
+ */
+static bool userns_tree_images;
+
+bool rst_has_nested_userns(void)
+{
+	return userns_tree_images;
+}
+
+static struct ns_id *rst_top_userns(void)
+{
+	return lookup_ns_by_id(root_item->ids->user_ns_id, &user_ns_desc);
+}
+
+/* 1 if it is the image of a nested user namespace, 0 if not */
+static int read_nested_userns_img(unsigned int id)
+{
+	struct cr_img *img;
+	UsernsEntry *e;
+	struct ns_id *ns;
+	int ret;
+
+	img = open_image(CR_FD_USERNS, O_RSTR, id);
+	if (!img)
+		return -1;
+	ret = pb_read_one_eof(img, &e, PB_USERNS);
+	close_image(img);
+	if (ret <= 0)
+		return ret;
+
+	if (!e->has_parent_id) {
+		userns_entry__free_unpacked(e, NULL);
+		return 0;
+	}
+
+	if (!e->has_owner_uid || !e->has_setgroups_allowed) {
+		pr_err("No owner or setgroups for user namespace %u in the images\n", id);
+		userns_entry__free_unpacked(e, NULL);
+		return -1;
+	}
+
+	ns = lookup_ns_by_id(id, &user_ns_desc);
+	if (!ns) {
+		/* No task is in it */
+		ns = rst_new_ns_id(id, 0, &user_ns_desc, NS_OTHER);
+		if (!ns) {
+			userns_entry__free_unpacked(e, NULL);
+			return -1;
+		}
+	}
+	ns->user.e = e;
+
+	return 1;
+}
+
+static int set_userns_owner(struct ns_id *userns, struct ns_desc *nd, unsigned int id)
+{
+	struct ns_id *ns;
+
+	ns = lookup_ns_by_id(id, nd);
+	if (!ns) {
+		pr_err("No %s namespace %u of user namespace %u in the tree\n", nd->str, id, userns->id);
+		return -1;
+	}
+	ns->user_ns = userns;
+
+	return 0;
+}
+
+/*
+ * Read the images of the user namespaces nested below the one of the root
+ * task, link them to their parents and mark the namespaces they own. Called
+ * from prepare_pstree(), after the tasks and their namespaces are read.
+ */
+int read_userns_tree(void)
+{
+	struct ns_id *top, *ns, *p;
+	struct dirent *de;
+	int dfd, n = 0, ret;
+	size_t i;
+	DIR *d;
+
+	if (opts.stream)
+		return 0;
+
+	dfd = dup(get_service_fd(IMG_FD_OFF));
+	if (dfd < 0) {
+		pr_perror("Can't dup the images directory");
+		return -1;
+	}
+	d = fdopendir(dfd);
+	if (!d) {
+		pr_perror("Can't open the images directory");
+		close(dfd);
+		return -1;
+	}
+
+	while ((de = readdir(d))) {
+		unsigned int id;
+		int len = 0;
+
+		if (sscanf(de->d_name, "userns-%u.img%n", &id, &len) != 1 || de->d_name[len])
+			continue;
+		ret = read_nested_userns_img(id);
+		if (ret < 0) {
+			closedir(d);
+			return -1;
+		}
+		n += ret;
+	}
+	closedir(d);
+
+	if (!n)
+		return 0;
+
+	userns_tree_images = true;
+
+	top = rst_top_userns();
+	if (!top) {
+		pr_err("No user namespace for the root task\n");
+		return -1;
+	}
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next) {
+		if (ns->nd != &user_ns_desc || ns == top)
+			continue;
+
+		if (!ns->user.e) {
+			pr_err("No image for the nested user namespace %u\n", ns->id);
+			return -1;
+		}
+
+		p = lookup_ns_by_id(ns->user.e->parent_id, &user_ns_desc);
+		if (!p || (p != top && !p->user.e)) {
+			pr_err("No parent user namespace %u for %u\n", ns->user.e->parent_id, ns->id);
+			return -1;
+		}
+		ns->user.parent = p;
+	}
+
+	for (ns = ns_ids; ns != NULL; ns = ns->next) {
+		unsigned int level = 0;
+
+		if (ns->nd != &user_ns_desc || ns == top)
+			continue;
+
+		for (p = ns; p != top; p = p->user.parent) {
+			/* The kernel nests 32 user namespaces at most */
+			if (++level > 32) {
+				pr_err("User namespace %u is not below the one of the root task\n", ns->id);
+				return -1;
+			}
+		}
+		ns->user.level = level;
+
+		for (i = 0; i < ns->user.e->n_owned_pidns_ids; i++)
+			if (set_userns_owner(ns, &pid_ns_desc, ns->user.e->owned_pidns_ids[i]))
+				return -1;
+
+		for (i = 0; i < ns->user.e->n_owned_ns; i++) {
+			UsernsOwnedNs *o = ns->user.e->owned_ns[i];
+
+			pr_err("Can't restore the %s namespace %u owned by the nested user namespace %u\n", o->type,
+			       o->id, ns->id);
+			return -1;
+		}
+
+		pr_info("Nested user namespace %u: parent %u, level %u, owner %u, setgroups %s\n", ns->id,
+			ns->user.parent->id, level, ns->user.e->owner_uid,
+			ns->user.e->setgroups_allowed ? "allow" : "deny");
+	}
+
+	ns = lookup_ns_by_id(root_item->ids->pid_ns_id, &pid_ns_desc);
+	if (ns && ns->user_ns) {
+		pr_err("The pid namespace of the root task is owned by a nested user namespace\n");
+		return -1;
+	}
+
+	return 0;
 }

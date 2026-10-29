@@ -104,6 +104,13 @@ struct ns_id {
 	char *ext_key;
 
 	/*
+	 * On restore of a tree with nested user namespaces: the nested user
+	 * namespace that owns this namespace, NULL if the user namespace of
+	 * the root task owns it.
+	 */
+	struct ns_id *user_ns;
+
+	/*
 	 * For mount namespaces on restore -- indicates that
 	 * the namespace in question is created (all mounts
 	 * are mounted) and other tasks may do setns on it
@@ -141,8 +148,17 @@ struct ns_id {
 			NetnsEntry *netns;
 		} net;
 
+		/*
+		 * A user namespace nested below the one of the root task, on
+		 * restore: its parent, how many levels it is below the one of
+		 * the root task, and the fdstore id of the namespace once criu
+		 * has created it.
+		 */
 		struct {
 			UsernsEntry *e;
+			struct ns_id *parent;
+			unsigned int level;
+			int nsfd_id;
 		} user;
 
 		/*
@@ -185,6 +201,8 @@ extern int collect_nested_pid_namespaces(void);
 extern int collect_user_ns_tree(void);
 extern int read_nested_pid_ns_img(void);
 extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i);
+extern int read_userns_tree(void);
+extern bool rst_has_nested_userns(void);
 extern int collect_mnt_namespaces(bool for_dump);
 extern int dump_mnt_namespaces(void);
 extern int dump_namespaces(struct pstree_item *item, unsigned int ns_flags);
