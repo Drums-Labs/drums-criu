@@ -10,8 +10,37 @@ message uid_gid_extent {
 	required uint32 count		= 3;
 }
 
+/* A namespace owned by a user namespace, by its type ("net", "mnt"...) and id */
+message userns_owned_ns {
+	required string type		= 1;
+	required uint32 id		= 2;
+}
+
 message userns_entry {
 	repeated uid_gid_extent uid_map	= 1;
 	repeated uid_gid_extent gid_map = 2;
 	repeated binfmt_misc_entry binfmt_misc = 3;
+
+	/*
+	 * With --nested-pidns, dump writes an image for every user
+	 * namespace of the tree: the one of the root task and those nested
+	 * below it. A nested one has the id of its parent, and its uid_map
+	 * and gid_map are as seen from the parent (what was written to
+	 * /proc/<pid>/uid_map from there). The one of the root task has no
+	 * parent_id, its maps are as seen by criu, as before.
+	 *
+	 * owner_uid is the euid of the task that created the namespace, as
+	 * seen from the parent (from criu for the one of the root task).
+	 * The kernel does not report the egid of that task, so there is no
+	 * owner gid.
+	 *
+	 * The namespaces of the tree that the user namespace owns are listed
+	 * by their ids: the pid namespaces (the ids of the pidns images) in
+	 * owned_pidns_ids, the others in owned_ns.
+	 */
+	optional uint32 parent_id	= 4;
+	optional uint32 owner_uid	= 5;
+	optional bool setgroups_allowed	= 6;
+	repeated uint32 owned_pidns_ids	= 7;
+	repeated userns_owned_ns owned_ns = 8;
 }
