@@ -85,6 +85,15 @@ struct rst_info {
 
 	struct rst_rseq *rseqe;
 
+	/*
+	 * RLIMIT_FSIZE from the image. The restorer does not set it (it
+	 * writes the restore log until its last instruction); criu sets it
+	 * once the task is stopped on its final rt_sigreturn.
+	 */
+	bool has_fsize_rlim;
+	u64 fsize_rlim_cur;
+	u64 fsize_rlim_max;
+
 	futex_t shstk_enable;
 	futex_t shstk_unlock;
 

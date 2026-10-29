@@ -499,6 +499,16 @@ static void restore_rlims(struct task_restore_args *ta)
 	for (r = 0; r < ta->rlims_n; r++) {
 		struct krlimit krlim;
 
+		/*
+		 * The restorer writes the restore log, a regular file, until
+		 * its last rt_sigreturn. With a small RLIMIT_FSIZE every write
+		 * queues a SIGXFSZ that kills the task once it is released.
+		 * criu sets this limit when the restorer is done, see
+		 * restore_fsize_rlimits().
+		 */
+		if (r == RLIMIT_FSIZE)
+			continue;
+
 		krlim.rlim_cur = ta->rlims[r].rlim_cur;
 		krlim.rlim_max = ta->rlims[r].rlim_max;
 		sys_setrlimit(r, &krlim);
