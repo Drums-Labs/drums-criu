@@ -112,8 +112,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *   bound to 127.0.0.1:7002 and one connected to it, a unix stream pair
  *   with 5 bytes queued, a unix datagram socket bound to an abstract name
  *   (the same one in both) and one connected to it, a netlink route socket
- *   bound to RTMGRP_LINK and a packet socket bound to lo. T has a UDP
- *   socket and a unix stream pair in its own net namespace.
+ *   bound to RTMGRP_LINK, a packet socket bound to lo, and unbound TCP,
+ *   UDP and netlink sockets. T has a UDP socket and a unix stream pair in
+ *   its own net namespace.
  * T reads, for every socket of every task (with pidfd_getfd()): its net
  * namespace, family, type, protocol, local and peer addresses, whether it
  * listens, the TCP state and the bytes queued. After restore, N1 and N2
@@ -142,6 +143,8 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *       mounts a tmpfs on D/tmp with a file, a tmpfs on D/tmp/sub/in, a
  *       read-only bind of D/tmp/sub on D/bind, and proc of P1 on D/proc,
  *       makes D/tmp shared and binds D/tmp/sub on D/bind2, a peer of it.
+ *   M3  child of M1, init of P3 (owned by UM), in the mount namespace of
+ *       M1, where it mounts proc of P3 on D/proc3, before M2 is made.
  *   M2  child of M1, init of P2, in UM2 nested in UM ("0 0 1000"), in a
  *       mount namespace owned by UM2 copied from the one of M1, with a
  *       slave of D/tmp. It mounts a tmpfs on D/tmp/x and proc of P2 on
@@ -196,8 +199,8 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #define NR_TASKS 4
 #define NR_READY 3
 #elif VARIANT == 8
-#define NR_TASKS 3
-#define NR_READY 2
+#define NR_TASKS 4
+#define NR_READY 3
 #elif VARIANT == 9
 #define NR_TASKS 5
 #define NR_READY 2
@@ -860,6 +863,7 @@ static int fd_label(int fd);
 
 struct net_sks {
 	int tcp_listen, udp_bound, udp_conn, unix_pair[2], dgram_bound, dgram_conn, nl, packet;
+	int tcp_unbound, udp_unbound, nl_unbound;
 };
 
 static struct net_sks sks;
@@ -943,6 +947,13 @@ static void make_sockets(void)
 	sks.packet = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
 	if (sks.packet < 0 || bind(sks.packet, (struct sockaddr *)&ll, sizeof(ll)))
 		die("packet");
+
+	/* sock_diag does not show these, dump asks the sockets for their net namespace */
+	sks.tcp_unbound = socket(AF_INET, SOCK_STREAM, 0);
+	sks.udp_unbound = socket(AF_INET, SOCK_DGRAM, 0);
+	sks.nl_unbound = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (sks.tcp_unbound < 0 || sks.udp_unbound < 0 || sks.nl_unbound < 0)
+		die("unbound sockets");
 }
 
 /* Use the sockets of the task in its net namespace */
@@ -1503,6 +1514,25 @@ static void check_m2(char *buf, size_t size)
 	check_mounts(buf, size, MNT_DIR "/tmp/x", MNT_DIR "/proc2");
 }
 
+static void check_m3(char *buf, size_t size)
+{
+	check_mounts(buf, size, MNT_DIR "/tmp", MNT_DIR "/proc3");
+}
+
+static int m3_pipe[2];
+
+/* In the mount namespace of M1, the init of P3 mounts the proc of P3 */
+static void run_m3(void)
+{
+	if (getpid() != 1)
+		die("M3 is not an init");
+	do_mount("proc", MNT_DIR "/proc3", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	/* M2 is a copy of the mount namespace with it */
+	if (write(m3_pipe[1], "m", 1) != 1)
+		die("write");
+	serve(2, check_m3);
+}
+
 static void run_m2(void)
 {
 	if (getpid() != 1)
@@ -1518,8 +1548,13 @@ static void run_m2(void)
 
 static void run_m1(void)
 {
+	pid_t m3;
+	char c;
+
 	if (getpid() != 1)
 		die("M1 is not an init");
+	if (pipe(m3_pipe))
+		die("pipe");
 	do_mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
 	do_mount("tmpfs", MNT_DIR "/tmp", "tmpfs", 0, "size=1m,mode=755");
 	write_str(MNT_DIR "/tmp/f", "m1-data");
@@ -1533,6 +1568,14 @@ static void run_m1(void)
 	do_mount("none", MNT_DIR "/tmp", NULL, MS_SHARED, NULL);
 	do_mount(MNT_DIR "/tmp/sub", MNT_DIR "/bind2", NULL, MS_BIND, NULL);
 
+	m3 = spawn(CLONE_NEWPID);
+	if (m3 < 0)
+		die("clone");
+	if (m3 == 0)
+		run_m3();
+	if (read(m3_pipe[0], &c, 1) != 1)
+		die("read");
+
 	clone_userns(0, "0 0 1000", "0 0 1000", 0, CLONE_NEWPID | CLONE_NEWNS, run_m2);
 	start_thread();
 	serve(0, check_m1);
@@ -1540,8 +1583,8 @@ static void run_m1(void)
 
 static pid_t make_tree(void)
 {
-	const char *dirs[] = { MNT_DIR,		 MNT_DIR "/tmp",  MNT_DIR "/bind",
-			       MNT_DIR "/bind2", MNT_DIR "/proc", MNT_DIR "/proc2" };
+	const char *dirs[] = { MNT_DIR,		 MNT_DIR "/tmp",   MNT_DIR "/bind",  MNT_DIR "/bind2",
+			       MNT_DIR "/proc", MNT_DIR "/proc2", MNT_DIR "/proc3" };
 	size_t i;
 
 	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
@@ -1555,7 +1598,7 @@ static int check_before(void)
 	char buf[1024];
 	int k;
 
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 3; k++) {
 		if (ask_cmd(k, 'b', buf, sizeof(buf))) {
 			fail("M%d does not answer", k + 1);
 			return -1;
@@ -1571,11 +1614,11 @@ static int check_before(void)
 
 static int check_after(void)
 {
-	const char *want[] = { "ok m1-data locked", "ok m2-data locked" };
+	const char *want[] = { "ok m1-data locked", "ok m2-data locked", "ok m1-data locked" };
 	char buf[1024];
 	int k;
 
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 3; k++) {
 		if (ask(k, buf, sizeof(buf))) {
 			fail("M%d does not answer", k + 1);
 			return -1;
