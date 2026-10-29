@@ -166,9 +166,11 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  * sandbox. Chrome clones its zygote with CLONE_NEWUSER, CLONE_NEWPID and
  * CLONE_NEWNET, and the zygote then unshares a second user namespace, so the
  * first one is left with no task but still owns the pid and net namespaces.
- *   Z   init of P1 and in N1, both owned by UA (owner 1000, "0 1000 1",
- *       setgroups deny); Z unshares UB nested in UA ("0 0 1", written by Z
- *       itself), so no task is in UA. It has a thread.
+ *   Z   init of P1 and in N1, both owned by UA (owner 1000, uid 1000 and
+ *       gid 1000 mapped to themselves, "1000 1000 1", setgroups deny, as
+ *       Chrome maps them: gid 0 has no mapping); Z unshares UB nested in UA
+ *       (the same maps, written by Z itself), so no task is in UA. It has a
+ *       thread.
  *   R1  child of Z, init of P2 owned by UB, own session, with a thread
  *   R2  child of Z, init of P3 owned by UB, own session, with a thread
  *   K   child of Z in P1, own session, with a thread
@@ -340,6 +342,13 @@ static pid_t proc_pid(void)
 	return pid;
 }
 
+#if VARIANT == 10
+/* Chrome keeps its own uid and gid, the only ones its maps map */
+#define CHILD_ID 1000
+#else
+#define CHILD_ID 0
+#endif
+
 /* A task in a new user namespace owned by @owner (as seen by the caller) */
 static pid_t clone_userns(uid_t owner, const char *uid_map, const char *gid_map, int deny, unsigned long flags,
 			  void (*fn)(void))
@@ -376,7 +385,7 @@ static pid_t clone_userns(uid_t owner, const char *uid_map, const char *gid_map,
 		close(to_child[1]);
 		close(to_parent[0]);
 		close(to_parent[1]);
-		if (setresgid(0, 0, 0) || setresuid(0, 0, 0))
+		if (setresgid(CHILD_ID, CHILD_ID, CHILD_ID) || setresuid(CHILD_ID, CHILD_ID, CHILD_ID))
 			die("setres[ug]id");
 		if (prctl(PR_SET_SECUREBITS, 0, 0, 0, 0))
 			die("PR_SET_SECUREBITS");
@@ -1946,8 +1955,8 @@ static void run_z(void)
 	/* setresuid() in clone_userns() made Z not dumpable, its /proc files would be root's */
 	if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
 		die("PR_SET_DUMPABLE");
-	write_self("uid_map", "0 0 1");
-	write_self("gid_map", "0 0 1");
+	write_self("uid_map", "1000 1000 1");
+	write_self("gid_map", "1000 1000 1");
 	for (i = 0; i < 2; i++) {
 		pid_t r = spawn(CLONE_NEWPID);
 
@@ -1963,7 +1972,7 @@ static void run_z(void)
 
 static pid_t make_tree(void)
 {
-	return clone_userns(1000, "0 1000 1", "0 1000 1", 1, CLONE_NEWPID | CLONE_NEWNET, run_z);
+	return clone_userns(1000, "1000 1000 1", "1000 1000 1", 1, CLONE_NEWPID | CLONE_NEWNET, run_z);
 }
 
 static int check_after(void)
