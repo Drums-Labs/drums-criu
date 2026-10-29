@@ -3,6 +3,15 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <sys/un.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/if_packet.h>
+#include <linux/if_ether.h>
+#include <linux/sockios.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -88,6 +97,23 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  * the filters themselves (PTRACE_SECCOMP_GET_FILTER), and after restore
  * every thread runs the four syscalls and tells which errno they gave.
  *
+ * VARIANT 6 (userns_sk01): sockets in net namespaces owned by a nested
+ * user namespace.
+ *   N1  init of R1, in UN (owner 0, "0 100000 65536") and in NA owned by
+ *       UN with lo up, with a thread
+ *   N2  child of N1 in NB, also owned by UN, with lo up
+ *   Each of N1 and N2 has a TCP listener on 127.0.0.1:7001, a UDP socket
+ *   bound to 127.0.0.1:7002 and one connected to it, a unix stream pair
+ *   with 5 bytes queued, a unix datagram socket bound to an abstract name
+ *   (the same one in both) and one connected to it, a netlink route socket
+ *   bound to RTMGRP_LINK and a packet socket bound to lo. T has a UDP
+ *   socket and a unix stream pair in its own net namespace.
+ * T reads, for every socket of every task (with pidfd_getfd()): its net
+ * namespace, family, type, protocol, local and peer addresses, whether it
+ * listens, the TCP state and the bytes queued. After restore, N1 and N2
+ * connect to their listener, read the queued bytes and exchange a
+ * datagram on the abstract name.
+ *
  * T reads, for every task and thread: NSpid, NSpgid, NSsid, State, Uid, Gid
  * and Groups; for every task: uid_map, gid_map, setgroups, which user, pid
  * and net namespaces it shares with the others, the parent of its user
@@ -111,6 +137,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #elif VARIANT == 5
 #define NR_TASKS 5
 #define NR_READY 6
+#elif VARIANT == 6
+#define NR_TASKS 3
+#define NR_READY 2
 #endif
 
 /* The tasks that answer requests of T after restore, see serve() */
@@ -749,6 +778,343 @@ static int check_after(void)
 {
 	return check_probes("after C/R");
 }
+#elif VARIANT == 6
+struct snap;
+static int snap_add(struct snap *s, const char *str);
+static int fd_label(int fd);
+
+struct net_sks {
+	int tcp_listen, udp_bound, udp_conn, unix_pair[2], dgram_bound, dgram_conn, nl, packet;
+};
+
+static struct net_sks sks;
+
+static void lo_up(void)
+{
+	struct ifreq ifr = {};
+	int sk;
+
+	sk = socket(AF_INET, SOCK_DGRAM, 0);
+	if (sk < 0)
+		die("socket");
+	strcpy(ifr.ifr_name, "lo");
+	if (ioctl(sk, SIOCGIFFLAGS, &ifr))
+		die("SIOCGIFFLAGS");
+	ifr.ifr_flags |= IFF_UP;
+	if (ioctl(sk, SIOCSIFFLAGS, &ifr))
+		die("SIOCSIFFLAGS");
+	close(sk);
+}
+
+static void lo_addr(struct sockaddr_in *a, int port)
+{
+	memset(a, 0, sizeof(*a));
+	a->sin_family = AF_INET;
+	a->sin_port = htons(port);
+	a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+}
+
+static socklen_t abstract_addr(struct sockaddr_un *a)
+{
+	const char name[] = "userns_sk01";
+
+	memset(a, 0, sizeof(*a));
+	a->sun_family = AF_UNIX;
+	memcpy(a->sun_path + 1, name, sizeof(name) - 1);
+	return offsetof(struct sockaddr_un, sun_path) + sizeof(name);
+}
+
+static void make_sockets(void)
+{
+	struct sockaddr_nl nl = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK };
+	struct sockaddr_ll ll = { .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL) };
+	struct sockaddr_un un;
+	struct sockaddr_in a;
+	socklen_t ul;
+	int one = 1;
+
+	lo_up();
+
+	sks.tcp_listen = socket(AF_INET, SOCK_STREAM, 0);
+	lo_addr(&a, 7001);
+	if (sks.tcp_listen < 0 || setsockopt(sks.tcp_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) ||
+	    bind(sks.tcp_listen, (struct sockaddr *)&a, sizeof(a)) || listen(sks.tcp_listen, 4))
+		die("tcp listen");
+
+	sks.udp_bound = socket(AF_INET, SOCK_DGRAM, 0);
+	lo_addr(&a, 7002);
+	if (sks.udp_bound < 0 || bind(sks.udp_bound, (struct sockaddr *)&a, sizeof(a)))
+		die("udp bind");
+	sks.udp_conn = socket(AF_INET, SOCK_DGRAM, 0);
+	if (sks.udp_conn < 0 || connect(sks.udp_conn, (struct sockaddr *)&a, sizeof(a)))
+		die("udp connect");
+
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sks.unix_pair) || write(sks.unix_pair[0], "hello", 5) != 5)
+		die("unix pair");
+
+	ul = abstract_addr(&un);
+	sks.dgram_bound = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (sks.dgram_bound < 0 || bind(sks.dgram_bound, (struct sockaddr *)&un, ul))
+		die("unix dgram bind");
+	sks.dgram_conn = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (sks.dgram_conn < 0 || connect(sks.dgram_conn, (struct sockaddr *)&un, ul))
+		die("unix dgram connect");
+
+	sks.nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (sks.nl < 0 || bind(sks.nl, (struct sockaddr *)&nl, sizeof(nl)))
+		die("netlink");
+
+	ll.sll_ifindex = if_nametoindex("lo");
+	sks.packet = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+	if (sks.packet < 0 || bind(sks.packet, (struct sockaddr *)&ll, sizeof(ll)))
+		die("packet");
+}
+
+/* Use the sockets of the task in its net namespace */
+static void use_sockets(char *buf, size_t size)
+{
+	struct sockaddr_in a;
+	char c[8] = {};
+	int sk, ask;
+
+	lo_addr(&a, 7001);
+	sk = socket(AF_INET, SOCK_STREAM, 0);
+	if (sk < 0 || connect(sk, (struct sockaddr *)&a, sizeof(a))) {
+		snprintf(buf, size, "connect: %s", strerror(errno));
+		return;
+	}
+	ask = accept(sks.tcp_listen, NULL, NULL);
+	if (ask < 0 || write(sk, "t", 1) != 1 || read(ask, c, 1) != 1 || c[0] != 't') {
+		snprintf(buf, size, "tcp: %s", strerror(errno));
+		return;
+	}
+	close(sk);
+	close(ask);
+
+	if (read(sks.unix_pair[1], c, 5) != 5 || memcmp(c, "hello", 5)) {
+		snprintf(buf, size, "unix: %s", strerror(errno));
+		return;
+	}
+
+	if (write(sks.dgram_conn, "d", 1) != 1 || read(sks.dgram_bound, c, 1) != 1 || c[0] != 'd') {
+		snprintf(buf, size, "dgram: %s", strerror(errno));
+		return;
+	}
+
+	if (write(sks.udp_conn, "u", 1) != 1 || read(sks.udp_bound, c, 1) != 1 || c[0] != 'u') {
+		snprintf(buf, size, "udp: %s", strerror(errno));
+		return;
+	}
+
+	snprintf(buf, size, "ok");
+}
+
+static void run_n2(void)
+{
+	make_sockets();
+	serve(1, use_sockets);
+}
+
+static void run_n1(void)
+{
+	pid_t n2;
+
+	if (getpid() != 1)
+		die("N1 is not an init");
+	make_sockets();
+	n2 = spawn(CLONE_NEWNET);
+	if (n2 < 0)
+		die("clone");
+	if (n2 == 0)
+		run_n2();
+	start_thread();
+	serve(0, use_sockets);
+}
+
+static pid_t make_tree(void)
+{
+	pid_t pid;
+	int sk, pair[2];
+	struct sockaddr_in a;
+
+	pid = clone_userns(0, "0 100000 65536", "0 100000 65536", 0, CLONE_NEWPID | CLONE_NEWNET, run_n1);
+
+	/* Sockets of T, in its own net namespace */
+	lo_addr(&a, 0);
+	sk = socket(AF_INET, SOCK_DGRAM, 0);
+	if (sk < 0 || bind(sk, (struct sockaddr *)&a, sizeof(a)))
+		die("udp");
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) || write(pair[0], "abc", 3) != 3)
+		die("unix pair");
+	return pid;
+}
+
+static int check_after(void)
+{
+	char buf[1024];
+	int k;
+
+	for (k = 0; k < 2; k++) {
+		if (ask(k, buf, sizeof(buf))) {
+			fail("N%d does not answer", k + 1);
+			return -1;
+		}
+		test_msg("N%d: %s\n", k + 1, buf);
+		if (strcmp(buf, "ok")) {
+			fail("N%d can't use its sockets: %s", k + 1, buf);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+
+static int addr_str(int family, struct sockaddr_storage *ss, socklen_t len, char *out, size_t size)
+{
+	char a[INET6_ADDRSTRLEN];
+
+	switch (family) {
+	case AF_INET: {
+		struct sockaddr_in *in = (struct sockaddr_in *)ss;
+
+		inet_ntop(AF_INET, &in->sin_addr, a, sizeof(a));
+		return snprintf(out, size, "%s:%d", a, ntohs(in->sin_port));
+	}
+	case AF_UNIX: {
+		struct sockaddr_un *un = (struct sockaddr_un *)ss;
+		int n = len - offsetof(struct sockaddr_un, sun_path);
+
+		if (n <= 0)
+			return snprintf(out, size, "-");
+		if (un->sun_path[0])
+			return snprintf(out, size, "%.*s", n, un->sun_path);
+		return snprintf(out, size, "@%.*s", n - 1, un->sun_path + 1);
+	}
+	case AF_NETLINK: {
+		struct sockaddr_nl *nl = (struct sockaddr_nl *)ss;
+
+		/* The port id is the pid of the task, the ids of the pid namespaces are checked elsewhere */
+		return snprintf(out, size, "nl:%s/%x", nl->nl_pid ? "pid" : "0", nl->nl_groups);
+	}
+	case AF_PACKET: {
+		struct sockaddr_ll *ll = (struct sockaddr_ll *)ss;
+
+		return snprintf(out, size, "ll:%d/%x", ll->sll_ifindex, ntohs(ll->sll_protocol));
+	}
+	}
+	return snprintf(out, size, "?");
+}
+
+static int sk_info(int sk, char *out, size_t size)
+{
+	int domain, type, proto, acc = 0, q = -1, nsfd, len;
+	socklen_t l = sizeof(int);
+	struct sockaddr_storage ss;
+	socklen_t sl;
+
+	if (getsockopt(sk, SOL_SOCKET, SO_DOMAIN, &domain, &l) || getsockopt(sk, SOL_SOCKET, SO_TYPE, &type, &l) ||
+	    getsockopt(sk, SOL_SOCKET, SO_PROTOCOL, &proto, &l)) {
+		pr_perror("getsockopt");
+		return -1;
+	}
+	getsockopt(sk, SOL_SOCKET, SO_ACCEPTCONN, &acc, &l);
+
+	nsfd = ioctl(sk, SIOCGSKNS);
+	if (nsfd < 0) {
+		pr_perror("SIOCGSKNS");
+		return -1;
+	}
+	len = snprintf(out, size, " [sk net=%d %d/%d/%d%s", fd_label(nsfd), domain, type, proto, acc ? " listen" : "");
+	close(nsfd);
+
+	sl = sizeof(ss);
+	memset(&ss, 0, sizeof(ss));
+	if (!getsockname(sk, (struct sockaddr *)&ss, &sl)) {
+		len += snprintf(out + len, size - len, " local=");
+		len += addr_str(domain, &ss, sl, out + len, size - len);
+	}
+	sl = sizeof(ss);
+	memset(&ss, 0, sizeof(ss));
+	if (!getpeername(sk, (struct sockaddr *)&ss, &sl)) {
+		len += snprintf(out + len, size - len, " peer=");
+		len += addr_str(domain, &ss, sl, out + len, size - len);
+	}
+
+	if (domain == AF_INET && type == SOCK_STREAM) {
+		struct tcp_info ti;
+		socklen_t tl = sizeof(ti);
+
+		if (!getsockopt(sk, IPPROTO_TCP, TCP_INFO, &ti, &tl))
+			len += snprintf(out + len, size - len, " tcp=%d", ti.tcpi_state);
+	}
+	if (domain != AF_NETLINK && domain != AF_PACKET && !acc && !ioctl(sk, SIOCINQ, &q))
+		len += snprintf(out + len, size - len, " inq=%d", q);
+	len += snprintf(out + len, size - len, "]");
+	return len;
+}
+
+/* The sockets of @pid, by fd */
+static int snap_sockets(struct snap *s, pid_t pid)
+{
+	char path[64], out[4096];
+	struct dirent *de;
+	int pidfd, len;
+	DIR *d;
+
+	pidfd = syscall(SYS_pidfd_open, pid, 0);
+	if (pidfd < 0) {
+		pr_perror("pidfd_open %d", pid);
+		return -1;
+	}
+	snprintf(path, sizeof(path), "/proc/%d/fd", pid);
+	d = opendir(path);
+	if (!d) {
+		pr_perror("opendir %s", path);
+		close(pidfd);
+		return -1;
+	}
+
+	len = snprintf(out, sizeof(out), "%d sockets:", pid);
+	while ((de = readdir(d))) {
+		char link[64], target[64];
+		ssize_t n;
+		int fd, sk, l;
+
+		if (de->d_name[0] == '.')
+			continue;
+		fd = atoi(de->d_name);
+		snprintf(link, sizeof(link), "/proc/%d/fd/%d", pid, fd);
+		n = readlink(link, target, sizeof(target) - 1);
+		if (n < 0 || strncmp(target, "socket:", 7))
+			continue;
+		sk = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
+		if (sk < 0) {
+			pr_perror("pidfd_getfd %d %d", pid, fd);
+			closedir(d);
+			close(pidfd);
+			return -1;
+		}
+		len += snprintf(out + len, sizeof(out) - len, " %d", fd);
+		l = sk_info(sk, out + len, sizeof(out) - len);
+		close(sk);
+		if (l < 0) {
+			closedir(d);
+			close(pidfd);
+			return -1;
+		}
+		len += l;
+	}
+	closedir(d);
+	close(pidfd);
+	snprintf(out + len, sizeof(out) - len, "\n");
+	return snap_add(s, out);
+}
 #endif
 
 #if VARIANT != 5
@@ -1152,6 +1518,10 @@ static int snap_task(struct snap *s, pid_t pid)
 	s->nr_tasks++;
 	if (snap_ns(s, pid))
 		return -1;
+#if VARIANT == 6
+	if (snap_sockets(s, pid))
+		return -1;
+#endif
 	for (i = 0; i < nt; i++)
 		if (snap_thread(s, pid, tids[i], pid != getpid()))
 			return -1;
