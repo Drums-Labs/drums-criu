@@ -8,6 +8,9 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <sys/prctl.h>
+#include <signal.h>
 
 #include "log.h"
 #include "util.h"
@@ -670,6 +673,164 @@ static void test_block_compression(void)
 
 #endif
 
+static void test_parse_ns_ids_strings(void)
+{
+	pid_t ids[4];
+
+	assert(parse_ns_ids("\t42\n", ids, 4) == 1);
+	assert(ids[0] == 42);
+
+	assert(parse_ns_ids("\t1234\t7\t1\n", ids, 4) == 3);
+	assert(ids[0] == 1234 && ids[1] == 7 && ids[2] == 1);
+
+	/* NSpgid and NSsid show 0 at a level the group leader is not in */
+	assert(parse_ns_ids("\t10\t0", ids, 4) == 2);
+	assert(ids[0] == 10 && ids[1] == 0);
+
+	assert(parse_ns_ids("", ids, 4) == 0);
+	assert(parse_ns_ids("\t\n", ids, 4) == 0);
+
+	assert(parse_ns_ids("\t1\t2\t3\t4\t5\n", ids, 4) == -1);
+	assert(parse_ns_ids("\t12x\n", ids, 4) == -1);
+	assert(parse_ns_ids("\t-1\n", ids, 4) == -1);
+	assert(parse_ns_ids("\t99999999999\n", ids, 4) == -1);
+}
+
+static int read_status_ids(pid_t pid, const char *key, pid_t *ids)
+{
+	char path[64], *line = NULL;
+	size_t len = 0, klen = strlen(key);
+	int nr = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	while (getline(&line, &len, f) > 0) {
+		if (!strncmp(line, key, klen)) {
+			nr = parse_ns_ids(line + klen, ids, MAX_PID_NS_LEVELS);
+			break;
+		}
+	}
+	free(line);
+	fclose(f);
+	return nr;
+}
+
+static pid_t first_child(pid_t pid)
+{
+	char path[64];
+	FILE *f;
+	int child = -1;
+
+	snprintf(path, sizeof(path), "/proc/%d/task/%d/children", pid, pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	if (fscanf(f, "%d", &child) != 1)
+		child = -1;
+	fclose(f);
+	return child;
+}
+
+/*
+ * Runs in a helper process, as unshare(CLONE_NEWPID) changes the pid
+ * namespace of all its later children. Exit code 0 means pass, 77 skip.
+ */
+static int nested_pidns_helper(void)
+{
+	pid_t self[MAX_PID_NS_LEVELS], ids[MAX_PID_NS_LEVELS];
+	pid_t child, gchild;
+	int p[2], lvl, n;
+	char c;
+
+	lvl = read_status_ids(getpid(), "NSpid:", self);
+	if (lvl < 1)
+		return 77; /* no NSpid in this kernel */
+	assert(self[lvl - 1] == getpid());
+
+	if (unshare(CLONE_NEWPID)) {
+		if (unshare(CLONE_NEWUSER | CLONE_NEWPID))
+			return 77;
+	}
+
+	assert(pipe(p) == 0);
+	child = fork();
+	assert(child >= 0);
+	if (child == 0) {
+		/* pid 1 of the new pid namespace */
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+		if (getpid() != 1 || setsid() != 1)
+			_exit(1);
+		if (fork() == 0) {
+			pause();
+			_exit(0);
+		}
+		if (write(p[1], "x", 1) != 1)
+			_exit(1);
+		while (1)
+			pause();
+	}
+
+	close(p[1]);
+	assert(read(p[0], &c, 1) == 1);
+
+	/* The child: one level more than us, pid/pgid/sid 1 in its own */
+	n = read_status_ids(child, "NSpid:", ids);
+	assert(n == lvl + 1);
+	assert(memcmp(ids, self, (lvl - 1) * sizeof(pid_t)) == 0);
+	assert(ids[lvl - 1] == child && ids[lvl] == 1);
+
+	n = read_status_ids(child, "NSpgid:", ids);
+	assert(n == lvl + 1);
+	assert(ids[lvl - 1] == child && ids[lvl] == 1);
+
+	n = read_status_ids(child, "NSsid:", ids);
+	assert(n == lvl + 1);
+	assert(ids[lvl - 1] == child && ids[lvl] == 1);
+
+	/* The grandchild: pid 2 in the child's pid namespace, same group */
+	gchild = first_child(child);
+	assert(gchild > 0);
+
+	n = read_status_ids(gchild, "NSpid:", ids);
+	assert(n == lvl + 1);
+	assert(ids[lvl - 1] == gchild && ids[lvl] == 2);
+
+	n = read_status_ids(gchild, "NSpgid:", ids);
+	assert(n == lvl + 1);
+	assert(ids[lvl - 1] == child && ids[lvl] == 1);
+
+	n = read_status_ids(gchild, "NSsid:", ids);
+	assert(n == lvl + 1);
+	assert(ids[lvl - 1] == child && ids[lvl] == 1);
+
+	kill(child, SIGKILL);
+	waitpid(child, NULL, 0);
+	return 0;
+}
+
+static void test_parse_ns_ids_nested_pidns(void)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	assert(pid >= 0);
+	if (pid == 0)
+		_exit(nested_pidns_helper());
+
+	assert(waitpid(pid, &status, 0) == pid);
+	assert(WIFEXITED(status));
+	if (WEXITSTATUS(status) == 77) {
+		printf("SKIP: can't create a nested pid namespace\n");
+		return;
+	}
+	assert(WEXITSTATUS(status) == 0);
+	printf("nested pid namespace ids: ok\n");
+}
+
 int main(int argc, char *argv[], char *envp[])
 {
 	char **configuration;
@@ -683,6 +844,8 @@ int main(int argc, char *argv[], char *envp[])
 	test_pagemap_offset_alignment();
 	test_plugin_dispatch_all();
 	test_plugin_options();
+	test_parse_ns_ids_strings();
+	test_parse_ns_ids_nested_pidns();
 
 	i = parse_statement(0, "", configuration);
 	assert(i == 0);
