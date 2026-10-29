@@ -357,6 +357,11 @@ static struct ns_id *rst_new_ns_id(unsigned int id, pid_t pid, struct ns_desc *n
 			INIT_LIST_HEAD(&nsid->net.links);
 			nsid->net.netns = NULL;
 		}
+
+		if (nd == &pid_ns_desc) {
+			memset(&nsid->pid, 0, sizeof(nsid->pid));
+			futex_init(&nsid->pid.created);
+		}
 	}
 
 	return nsid;
@@ -379,6 +384,18 @@ int rst_add_ns_id(unsigned int id, struct pstree_item *i, struct ns_desc *nd)
 		return -1;
 
 	return 0;
+}
+
+/*
+ * The pid namespace in which @i creates its children. It is nested in the
+ * one of @i, and it may have no tasks in the images.
+ */
+int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i)
+{
+	if (lookup_ns_by_id(id, &pid_ns_desc))
+		return 0;
+
+	return rst_new_ns_id(id, vpid(i), &pid_ns_desc, NS_OTHER) ? 0 : -1;
 }
 
 struct ns_id *lookup_ns_by_kid(unsigned int kid, struct ns_desc *nd)
@@ -1954,8 +1971,10 @@ int read_nested_pid_ns_img(void)
 		if (ret == 0)
 			continue;
 
-		if (e->has_init_pid) {
-			if (!e->has_parent_id || !e->has_level || !e->init_pid || !e->level || e->ext_key) {
+		/* Without init_pid, a task unshared it and it has no init yet */
+		if (e->has_init_pid || e->has_parent_id) {
+			if (!e->has_parent_id || !e->has_level || (e->has_init_pid && !e->init_pid) || !e->level ||
+			    e->ext_key) {
 				pr_err("Bad nested pid namespace %u in the images\n", ns->id);
 				pidns_entry__free_unpacked(e, NULL);
 				return -1;
@@ -1966,7 +1985,7 @@ int read_nested_pid_ns_img(void)
 				pidns_entry__free_unpacked(e, NULL);
 				return -1;
 			}
-			ns->pid.init_pid = e->init_pid;
+			ns->pid.init_pid = e->has_init_pid ? e->init_pid : 0;
 			ns->pid.level = e->level;
 			pr_info("Nested pid namespace %u: parent %u, init %d, level %u\n", ns->id, e->parent_id,
 				e->init_pid, e->level);

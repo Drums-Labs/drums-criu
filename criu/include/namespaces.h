@@ -6,6 +6,7 @@
 #include "common/compiler.h"
 #include "files.h"
 #include "common/list.h"
+#include "common/lock.h"
 #include "images/netdev.pb-c.h"
 #include "images/userns.pb-c.h"
 
@@ -149,12 +150,15 @@ struct ns_id {
 		 * (--nested-pidns): its parent pid namespace, the pid of its
 		 * init in the pid namespace of the root task, and how many
 		 * levels it is below that one. init_pid is 0 for the other
-		 * pid namespaces.
+		 * pid namespaces, and for one that a task unshared and that
+		 * has no init yet. On restore, created is set once the init
+		 * is there.
 		 */
 		struct {
 			struct ns_id *parent;
 			pid_t init_pid;
 			unsigned int level;
+			futex_t created;
 		} pid;
 	};
 };
@@ -179,6 +183,7 @@ extern int walk_namespaces(struct ns_desc *nd, int (*cb)(struct ns_id *, void *)
 extern int collect_namespaces(bool for_dump);
 extern int collect_nested_pid_namespaces(void);
 extern int read_nested_pid_ns_img(void);
+extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i);
 extern int collect_mnt_namespaces(bool for_dump);
 extern int dump_mnt_namespaces(void);
 extern int dump_namespaces(struct pstree_item *item, unsigned int ns_flags);

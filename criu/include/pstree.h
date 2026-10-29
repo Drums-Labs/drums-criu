@@ -115,6 +115,7 @@ extern pid_t rst_own_pgid(struct pstree_item *item);
 extern pid_t rst_own_sid(struct pstree_item *item);
 extern int rst_set_tid(struct pstree_item *item, int thread, pid_t *set_tid);
 extern bool rst_has_nested_pidns(void);
+extern bool rst_in_pid_for_children(struct pstree_item *item);
 extern int dump_set_root_pidns_ids(struct pstree_item *item);
 extern int dump_set_root_pidns_tid(struct pstree_item *item, int i);
 extern struct pstree_item *__alloc_pstree_item(bool rst);

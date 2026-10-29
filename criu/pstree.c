@@ -832,6 +832,11 @@ static int read_pstree_ids(struct pstree_item *pi)
 		if (rst_add_ns_id(pi->ids->user_ns_id, pi, &user_ns_desc))
 			return -1;
 	}
+	if (pi->ids->has_pid_for_children_ns_id) {
+		if (rst_add_pid_for_children_ns_id(pi->ids->pid_for_children_ns_id, pi))
+			return -1;
+		nested_pidns_images = true;
+	}
 
 	return 0;
 }
@@ -1325,6 +1330,102 @@ static int check_nested_pidns_task(struct pstree_item *item, unsigned long newpi
 	return 0;
 }
 
+/* @item is created in the pid namespace for children of its parent */
+bool rst_in_pid_for_children(struct pstree_item *item)
+{
+	struct pstree_item *parent = item->parent;
+
+	return item->ids && parent && parent->ids && parent->ids->has_pid_for_children_ns_id &&
+	       parent->ids->pid_for_children_ns_id == item->ids->pid_ns_id;
+}
+
+/*
+ * A task in the pid namespace for children of its parent, which the parent
+ * enters before it forks the task: the init of a namespace that the parent
+ * unshared, or a task of a namespace nested below the one of the parent.
+ */
+static int check_pid_for_children_task(struct pstree_item *item)
+{
+	struct pstree_item *parent = item->parent;
+	int level = rst_pidns_level(item);
+	struct ns_id *ns;
+
+	ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+	if (!ns || !ns->pid.init_pid || ns->pid.level != level || level <= rst_pidns_level(parent)) {
+		pr_err("Task %d is not in a pid namespace nested in the one of its parent %d\n", vpid(item),
+		       vpid(parent));
+		return -1;
+	}
+
+	if (ns->pid.init_pid == vpid(item) &&
+	    (rst_own_pid(item) != INIT_PID || ns->pid.parent->id != parent->ids->pid_ns_id)) {
+		pr_err("Task %d is not the init of pid namespace %u of its parent %d\n", vpid(item), ns->id,
+		       vpid(parent));
+		return -1;
+	}
+
+	if (!kdat.has_clone3_set_tid) {
+		pr_err("Nested pid namespaces need clone3() with set_tid\n");
+		return -1;
+	}
+
+	pr_info("Task %d will be created in pid namespace %u for children of %d\n", vpid(item), ns->id,
+		vpid(parent));
+	return 0;
+}
+
+/*
+ * The pid namespace for children of a task is nested in its own one. If it
+ * has no init, it is a child of the own one, which the task unshares.
+ */
+static int check_pid_for_children(struct pstree_item *item)
+{
+	struct ns_id *ns, *p;
+
+	if (!item->ids->has_pid_for_children_ns_id)
+		return 0;
+
+	ns = lookup_ns_by_id(item->ids->pid_for_children_ns_id, &pid_ns_desc);
+	if (!ns || !ns->pid.parent) {
+		pr_err("No nested pid namespace in the images for the children of %d\n", vpid(item));
+		return -1;
+	}
+
+	for (p = ns; p && p->id != item->ids->pid_ns_id; p = p->pid.parent)
+		;
+	if (!p || (!ns->pid.init_pid && (ns->pid.parent->id != item->ids->pid_ns_id ||
+					  ns->pid.level != rst_pidns_level(item) + 1))) {
+		pr_err("The pid namespace %u for children of %d is not nested in its own\n", ns->id, vpid(item));
+		return -1;
+	}
+
+	pr_info("Task %d creates its children in pid namespace %u%s\n", vpid(item), ns->id,
+		ns->pid.init_pid ? "" : ", which has no init");
+	return 0;
+}
+
+/*
+ * If @item creates the init of its pid namespace for children, it forks the
+ * init first, before the other children in that namespace. Run on @item
+ * before for_each_pstree_item() goes to its children.
+ */
+static void pid_for_children_init_first(struct pstree_item *item)
+{
+	struct pstree_item *child;
+	struct ns_id *ns;
+
+	if (!item->ids->has_pid_for_children_ns_id)
+		return;
+
+	ns = lookup_ns_by_id(item->ids->pid_for_children_ns_id, &pid_ns_desc);
+	list_for_each_entry(child, &item->children, sibling) {
+		if (vpid(child) == ns->pid.init_pid && rst_in_pid_for_children(child)) {
+			list_move(&child->sibling, &item->children);
+			break;
+		}
+	}
+}
+
 static int prepare_pstree_kobj_ids(void)
 {
 	struct pstree_item *item;
@@ -1408,8 +1509,18 @@ static int prepare_pstree_kobj_ids(void)
 
 		cflags &= CLONE_ALLNS;
 
-		if (parent && check_nested_pidns_task(item, cflags & CLONE_NEWPID))
+		if (rst_in_pid_for_children(item)) {
+			/* The parent enters the pid namespace before the fork */
+			if (check_pid_for_children_task(item))
+				return -1;
+			rsti(item)->clone_flags &= ~CLONE_NEWPID;
+			cflags &= ~CLONE_NEWPID;
+		} else if (parent && check_nested_pidns_task(item, cflags & CLONE_NEWPID))
 			return -1;
+
+		if (check_pid_for_children(item))
+			return -1;
+		pid_for_children_init_first(item);
 
 		if (item == root_item) {
 			pr_info("Will restore in %lx namespaces\n", cflags);
