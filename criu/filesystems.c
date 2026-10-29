@@ -19,6 +19,7 @@
 #include "util.h"
 #include "fs-magic.h"
 #include "tty.h"
+#include "fdstore.h"
 
 #include "images/mnt.pb-c.h"
 #include "images/binfmt-misc.pb-c.h"
@@ -527,10 +528,45 @@ static int tmpfs_restore(struct mount_info *pm)
 		return -1;
 	}
 
-	ret = cr_system(img_raw_fd(img), -1, -1, "tar",
-			(char *[]){ "tar", "--extract", "--gzip", "--no-unquote", "--no-wildcards",
-				    "--preserve-permissions", "--directory", service_mountpoint(pm), NULL },
-			0);
+	if (pm->sb_userns_id) {
+		/*
+		 * A tmpfs owned by a nested user namespace, see
+		 * do_userns_mount(): root of that user namespace restores the
+		 * content with the ids as seen there. It may not be able to look
+		 * up the plain mountpoint, so tar runs in it.
+		 */
+		struct ns_id *userns = lookup_ns_by_id(pm->sb_userns_id, &user_ns_desc);
+		int cwd, ufd;
+
+		if (!userns || !userns->user.parent) {
+			pr_err("No nested user namespace %u for tmpfs %d\n", pm->sb_userns_id, pm->mnt_id);
+			close_image(img);
+			return -1;
+		}
+		ufd = fdstore_get(userns->user.nsfd_id);
+		cwd = open(".", O_PATH);
+		if (ufd < 0 || cwd < 0 || chdir(service_mountpoint(pm))) {
+			pr_perror("Can't go to %s", service_mountpoint(pm));
+			close_safe(&ufd);
+			close_safe(&cwd);
+			close_image(img);
+			return -1;
+		}
+		ret = cr_system_userns_fd(img_raw_fd(img), -1, -1, "tar",
+					  (char *[]){ "tar", "--extract", "--gzip", "--no-unquote", "--no-wildcards",
+						      "--preserve-permissions", "--directory", ".", NULL },
+					  0, ufd);
+		if (fchdir(cwd)) {
+			pr_perror("Can't go back to the working directory");
+			ret = -1;
+		}
+		close(cwd);
+		close(ufd);
+	} else
+		ret = cr_system(img_raw_fd(img), -1, -1, "tar",
+				(char *[]){ "tar", "--extract", "--gzip", "--no-unquote", "--no-wildcards",
+					    "--preserve-permissions", "--directory", service_mountpoint(pm), NULL },
+				0);
 	close_image(img);
 
 	if (ret) {

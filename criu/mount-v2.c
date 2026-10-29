@@ -22,6 +22,8 @@
 #include "common/list.h"
 #include "common/bug.h"
 #include "common/compiler.h"
+#include "pstree.h"
+#include "rst_info.h"
 
 #include "images/mnt.pb-c.h"
 
@@ -236,6 +238,198 @@ static int propagate_mount_v2(struct mount_info *mi)
 	return 0;
 }
 
+#ifndef MOUNT_ATTR_RDONLY
+#define MOUNT_ATTR_RDONLY      0x00000001
+#define MOUNT_ATTR_NOSUID      0x00000002
+#define MOUNT_ATTR_NODEV       0x00000004
+#define MOUNT_ATTR_NOEXEC      0x00000008
+#define MOUNT_ATTR_NOATIME     0x00000010
+#define MOUNT_ATTR_STRICTATIME 0x00000020
+#define MOUNT_ATTR_NODIRATIME  0x00000080
+#endif
+#ifndef FSMOUNT_CLOEXEC
+#define FSMOUNT_CLOEXEC 0x00000001
+#endif
+#ifndef MOVE_MOUNT_BENEATH
+#define MOVE_MOUNT_BENEATH 0x00000200
+#endif
+
+/* The attributes of fsmount() for the MS_ flags of a mount */
+static unsigned int mount_attrs(unsigned long flags)
+{
+	unsigned int attr = 0;
+
+	if (flags & MS_RDONLY)
+		attr |= MOUNT_ATTR_RDONLY;
+	if (flags & MS_NOSUID)
+		attr |= MOUNT_ATTR_NOSUID;
+	if (flags & MS_NODEV)
+		attr |= MOUNT_ATTR_NODEV;
+	if (flags & MS_NOEXEC)
+		attr |= MOUNT_ATTR_NOEXEC;
+	if (flags & MS_NOATIME)
+		attr |= MOUNT_ATTR_NOATIME;
+	else if (flags & MS_STRICTATIME)
+		attr |= MOUNT_ATTR_STRICTATIME;
+	if (flags & MS_NODIRATIME)
+		attr |= MOUNT_ATTR_NODIRATIME;
+
+	return attr;
+}
+
+/*
+ * Create a superblock of @fstype with the options of @mi and the
+ * superblock flags of @sflags with fsopen(), returns a detached mount with
+ * the mount flags of @mflags. The uid= and gid= options are as criu sees
+ * them, @userns is the user namespace of the caller to translate them to.
+ */
+static int fsmount_mi(struct mount_info *mi, const char *fstype, unsigned long sflags, unsigned long mflags,
+		      struct ns_id *userns)
+{
+	char *opts = NULL, *opt, *save;
+	int fs, mfd = -1;
+
+	fs = cr_fsopen(fstype, FSOPEN_CLOEXEC);
+	if (fs < 0) {
+		pr_perror("Can't open a %s file system", fstype);
+		return -1;
+	}
+
+	if (mi->source && cr_fsconfig(fs, FSCONFIG_SET_STRING, "source", mi->source, 0)) {
+		pr_perror("Can't set the source of mount %d", mi->mnt_id);
+		goto out;
+	}
+
+	opts = xstrdup(mi->options);
+	if (!opts)
+		goto out;
+
+	for (opt = strtok_r(opts, ",", &save); opt; opt = strtok_r(NULL, ",", &save)) {
+		char *val = strchr(opt, '='), buf[16];
+		int ret;
+
+		if (!val) {
+			ret = cr_fsconfig(fs, FSCONFIG_SET_FLAG, opt, NULL, 0);
+		} else {
+			*val++ = '\0';
+			if (userns && (!strcmp(opt, "uid") || !strcmp(opt, "gid"))) {
+				unsigned int id;
+
+				if (userns_id_from_top(userns, strtoul(val, NULL, 10), opt[0] == 'u', &id)) {
+					pr_err("The %s %s of mount %d is not mapped in user namespace %u\n", opt, val,
+					       mi->mnt_id, userns->id);
+					goto out;
+				}
+				snprintf(buf, sizeof(buf), "%u", id);
+				val = buf;
+			}
+			ret = cr_fsconfig(fs, FSCONFIG_SET_STRING, opt, val, 0);
+		}
+		if (ret) {
+			pr_perror("Can't set the option %s of mount %d", opt, mi->mnt_id);
+			goto out;
+		}
+	}
+
+	if (((sflags & MS_RDONLY) && cr_fsconfig(fs, FSCONFIG_SET_FLAG, "ro", NULL, 0)) ||
+	    ((sflags & MS_SYNCHRONOUS) && cr_fsconfig(fs, FSCONFIG_SET_FLAG, "sync", NULL, 0)) ||
+	    ((sflags & MS_DIRSYNC) && cr_fsconfig(fs, FSCONFIG_SET_FLAG, "dirsync", NULL, 0)) ||
+	    ((sflags & MS_LAZYTIME) && cr_fsconfig(fs, FSCONFIG_SET_FLAG, "lazytime", NULL, 0))) {
+		pr_perror("Can't set the flags of mount %d", mi->mnt_id);
+		goto out;
+	}
+
+	if (cr_fsconfig(fs, FSCONFIG_CMD_CREATE, NULL, NULL, 0)) {
+		pr_perror("Can't create the %s of mount %d", fstype, mi->mnt_id);
+		goto out;
+	}
+
+	mfd = cr_fsmount(fs, FSMOUNT_CLOEXEC, mount_attrs(mflags));
+	if (mfd < 0)
+		pr_perror("Can't mount the %s of mount %d", fstype, mi->mnt_id);
+out:
+	xfree(opts);
+	close(fs);
+	return mfd;
+}
+
+struct userns_mount_arg {
+	struct mount_info *mi;
+	struct ns_id *userns;
+	const char *fstype;
+	unsigned long flags;
+	int mntns_fd;
+	int userns_fd;
+	int mfd;
+};
+
+static int userns_mount_child(void *_arg)
+{
+	struct userns_mount_arg *arg = _arg;
+
+	/* fsopen() wants a mount namespace owned by the user namespace */
+	if (setns(arg->mntns_fd, CLONE_NEWNS)) {
+		pr_perror("Can't enter the mount namespace of mount %d", arg->mi->mnt_id);
+		return 1;
+	}
+	if (setns(arg->userns_fd, CLONE_NEWUSER)) {
+		pr_perror("Can't enter the user namespace of mount %d", arg->mi->mnt_id);
+		return 1;
+	}
+
+	arg->mfd = fsmount_mi(arg->mi, arg->fstype, arg->flags, arg->flags, arg->userns);
+	return arg->mfd < 0;
+}
+
+/*
+ * A tmpfs owned by a nested user namespace (see tmpfs_sb_owner()): a
+ * container made it, and can remount it. A child of criu in a mount
+ * namespace owned by that user namespace and in it creates it, and criu
+ * puts it on the plain mountpoint.
+ */
+static int do_userns_mount(struct mount_info *mi, const char *src, const char *fstype, unsigned long mountflags)
+{
+	struct userns_mount_arg arg = { .mi = mi, .fstype = fstype, .flags = mountflags, .mfd = -1 };
+	struct ns_id *userns, *mntns;
+	int ret = -1;
+
+	userns = lookup_ns_by_id(mi->sb_userns_id, &user_ns_desc);
+	if (!userns || !userns->user.parent) {
+		pr_err("No nested user namespace %u for mount %d\n", mi->sb_userns_id, mi->mnt_id);
+		return -1;
+	}
+	arg.userns = userns;
+
+	mntns = mi->nsid;
+	if (mntns->user_ns != userns)
+		for (mntns = ns_ids; mntns != NULL; mntns = mntns->next)
+			if (mntns->nd == &mnt_ns_desc && mntns->user_ns == userns)
+				break;
+	if (!mntns) {
+		pr_err("No mount namespace of user namespace %u for mount %d\n", userns->id, mi->mnt_id);
+		return -1;
+	}
+
+	arg.mntns_fd = fdstore_get(mntns->mnt.nsfd_id);
+	arg.userns_fd = fdstore_get(userns->user.nsfd_id);
+	if (arg.mntns_fd < 0 || arg.userns_fd < 0)
+		goto out;
+
+	if (call_in_child_process(userns_mount_child, &arg) || arg.mfd < 0) {
+		pr_err("Can't create mount %d in user namespace %u\n", mi->mnt_id, userns->id);
+		goto out;
+	}
+
+	ret = sys_move_mount(arg.mfd, "", AT_FDCWD, mi->plain_mountpoint, MOVE_MOUNT_F_EMPTY_PATH);
+	if (ret)
+		pr_perror("Can't move mount %d to %s", mi->mnt_id, mi->plain_mountpoint);
+out:
+	close_safe(&arg.mfd);
+	close_safe(&arg.mntns_fd);
+	close_safe(&arg.userns_fd);
+	return ret;
+}
+
 /*
  * Mounts first mount of superblock
  */
@@ -251,6 +445,9 @@ static int do_new_mount_v2(struct mount_info *mi)
 	src = resolve_source(mi);
 	if (!src)
 		return -1;
+
+	if (mi->sb_userns_id && tp->code == FSTYPE__TMPFS)
+		do_mount = do_userns_mount;
 
 	/* Merge superblock and mount flags if it's possible */
 	if (!(mflags & ~MS_MNT_KNOWN_FLAGS) && !((sflags ^ mflags) & MS_RDONLY)) {
@@ -1195,15 +1392,27 @@ static int pre_create_mount_namespaces(void)
 		if (switch_ns_by_fd(empty_mntns, &mnt_ns_desc, orig_nsfd == -1 ? &orig_nsfd : NULL))
 			goto err;
 
-		/* Create the new mount namespace */
-		if (unshare(CLONE_NEWNS)) {
-			pr_perror("Unable to create a new mntns");
-			goto err;
-		}
+		if (nsid->user_ns) {
+			/* Owned by a nested user namespace, it is created in there */
+			nsfd = create_mnt_ns_in_userns(nsid);
+			if (nsfd < 0)
+				goto err;
+			if (setns(nsfd, CLONE_NEWNS)) {
+				pr_perror("Unable to enter mntns %u", nsid->id);
+				close(nsfd);
+				goto err;
+			}
+		} else {
+			/* Create the new mount namespace */
+			if (unshare(CLONE_NEWNS)) {
+				pr_perror("Unable to create a new mntns");
+				goto err;
+			}
 
-		nsfd = open_proc(PROC_SELF, "ns/mnt");
-		if (nsfd < 0)
-			goto err;
+			nsfd = open_proc(PROC_SELF, "ns/mnt");
+			if (nsfd < 0)
+				goto err;
+		}
 
 		/* Pin new mntns with a file descriptor */
 		nsid->mnt.nsfd_id = fdstore_add(nsfd);
@@ -1281,6 +1490,120 @@ err:
 	if (orig_nsfd >= 0 && restore_ns(orig_nsfd, &mnt_ns_desc))
 		exit_code = -1;
 	return exit_code;
+}
+
+/*
+ * Put a proc of the pid namespace of the caller in place of the proc mount
+ * @mi, see restore_nested_proc_mounts().
+ */
+static int replace_proc_mount(struct mount_info *mi)
+{
+	struct ns_id *root_mntns;
+	const char *mp = mi->ns_mountpoint;
+	int orig = -1, fd, mfd = -1, ret = -1;
+	struct mount_info *c;
+
+	/*
+	 * fsmount() of a proc checks that it reveals nothing more than a proc
+	 * of the mount namespace already does, unless init_user_ns owns it, as
+	 * it owns the one of the root task.
+	 */
+	root_mntns = lookup_ns_by_id(root_item->ids->mnt_ns_id, &mnt_ns_desc);
+	if (!root_mntns)
+		return -1;
+	fd = fdstore_get(root_mntns->mnt.nsfd_id);
+	if (fd < 0)
+		return -1;
+	if (switch_ns_by_fd(fd, &mnt_ns_desc, &orig)) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+
+	mfd = fsmount_mi(mi, "proc", mi->sb_flags, mi->flags, NULL);
+	if (mfd < 0)
+		goto out;
+
+	fd = fdstore_get(mi->nsid->mnt.nsfd_id);
+	if (fd < 0)
+		goto out;
+	if (switch_ns_by_fd(fd, &mnt_ns_desc, NULL)) {
+		close(fd);
+		goto out;
+	}
+	close(fd);
+
+	if (sys_move_mount(mfd, "", AT_FDCWD, mp, MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_BENEATH)) {
+		pr_perror("Can't put a proc beneath %s", mp);
+		goto out;
+	}
+
+	/* The mounts on the old proc go to the new one */
+	list_for_each_entry(c, &mi->children, siblings) {
+		const char *rel = c->ns_mountpoint + strlen(mp);
+		int tfd;
+
+		while (*rel == '/')
+			rel++;
+		tfd = openat(mfd, rel, O_PATH | O_NOFOLLOW);
+		if (tfd < 0) {
+			pr_perror("Can't open %s in the new proc of %s", rel, mp);
+			goto out;
+		}
+		fd = sys_move_mount(AT_FDCWD, c->ns_mountpoint, tfd, "", MOVE_MOUNT_T_EMPTY_PATH);
+		close(tfd);
+		if (fd) {
+			pr_perror("Can't move %s to the new proc", c->ns_mountpoint);
+			goto out;
+		}
+	}
+
+	if ((mi->shared_id || mi->master_id) &&
+	    sys_move_mount(AT_FDCWD, mp, mfd, "", MOVE_MOUNT_SET_GROUP | MOVE_MOUNT_T_EMPTY_PATH)) {
+		pr_perror("Can't give the sharing of %s to the new proc", mp);
+		goto out;
+	}
+
+	if (umount2(mp, MNT_DETACH)) {
+		pr_perror("Can't remove the old proc of %s", mp);
+		goto out;
+	}
+
+	pr_info("Proc of %s (mount %d) is now the one of pid namespace %u\n", mp, mi->mnt_id, mi->proc_pidns_id);
+	ret = 0;
+out:
+	close_safe(&mfd);
+	if (orig >= 0 && restore_ns(orig, &mnt_ns_desc))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * The mount namespaces are restored before the tasks, so before the pid
+ * namespaces nested below the one of the root task: their proc mounts are
+ * restored as procs of the pid namespace of the root task. The init of
+ * such a pid namespace, before it forks its children, puts a proc of its
+ * pid namespace beneath each of them with MOVE_MOUNT_BENEATH, moves the
+ * mounts on top to the new one, gives it the sharing of the old one and
+ * removes the old one. Files open on the old one are not moved.
+ */
+int restore_nested_proc_mounts(struct pstree_item *item)
+{
+	struct mount_info *mi;
+
+	if (opts.mntns_compat_mode || !(root_ns_mask & CLONE_NEWNS))
+		return 0;
+	if (!item->parent || !item->ids || rst_own_pid(item) != INIT_PID)
+		return 0;
+
+	for (mi = mntinfo; mi != NULL; mi = mi->next) {
+		if (mi->fstype->code != FSTYPE__PROC || mi->proc_pidns_id != item->ids->pid_ns_id)
+			continue;
+		if (replace_proc_mount(mi))
+			return -1;
+	}
+
+	return 0;
 }
 
 /* The main entry point of mount-v2 for creating mounts */

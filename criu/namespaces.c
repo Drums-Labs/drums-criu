@@ -3342,6 +3342,8 @@ int read_userns_tree(void)
 				nd = &uts_ns_desc;
 			else if (!strcmp(o->type, "ipc"))
 				nd = &ipc_ns_desc;
+			else if (!strcmp(o->type, "mnt"))
+				nd = &mnt_ns_desc;
 			else {
 				pr_err("Can't restore the %s namespace %u owned by the nested user namespace %u\n",
 				       o->type, o->id, ns->id);
@@ -3807,6 +3809,18 @@ int enter_pid_ns_in_userns(struct ns_id *ns)
 	return ret;
 }
 
+/* A mount namespace owned by a nested user namespace, copied from the one of the caller */
+int create_mnt_ns_in_userns(struct ns_id *ns)
+{
+	int fd;
+
+	fd = create_ns_in_userns(ns, CLONE_NEWNS);
+	if (fd >= 0)
+		pr_info("Created mount namespace %u in user namespace %u\n", ns->id, ns->user_ns->id);
+
+	return fd;
+}
+
 /* A net namespace owned by a nested user namespace, returns its fd */
 int create_net_ns_in_userns(struct ns_id *ns)
 {
@@ -3868,6 +3882,32 @@ static int top_userns_id(struct ns_id *ns, unsigned int id, bool uid, unsigned i
 
 	*ret = id;
 	return 0;
+}
+
+/* The uid (or gid) @id seen from the user namespace of the root task, as seen from @ns */
+int userns_id_from_top(struct ns_id *ns, unsigned int id, bool uid, unsigned int *ret)
+{
+	UidGidExtent **map;
+	size_t i, n;
+
+	if (!ns->user.parent) {
+		*ret = id;
+		return 0;
+	}
+
+	if (userns_id_from_top(ns->user.parent, id, uid, &id))
+		return -1;
+
+	map = uid ? ns->user.e->uid_map : ns->user.e->gid_map;
+	n = uid ? ns->user.e->n_uid_map : ns->user.e->n_gid_map;
+	for (i = 0; i < n; i++) {
+		if (id >= map[i]->lower_first && id - map[i]->lower_first < map[i]->count) {
+			*ret = map[i]->first + (id - map[i]->lower_first);
+			return 0;
+		}
+	}
+
+	return -1;
 }
 
 struct fill_ns_arg {

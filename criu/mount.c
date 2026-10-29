@@ -3264,6 +3264,8 @@ static int collect_mnt_from_image(struct mount_info **head, struct mount_info **
 		pm->master_id = me->master_id;
 		pm->need_plugin = me->with_plugin;
 		pm->deleted = me->deleted;
+		pm->proc_pidns_id = me->has_proc_pid_ns_id ? me->proc_pid_ns_id : 0;
+		pm->sb_userns_id = me->has_sb_user_ns_id ? me->sb_user_ns_id : 0;
 		pm->is_ns_root = is_root(me->mountpoint);
 		if (me->has_internal_sharing)
 			pm->internal_sharing = me->internal_sharing;

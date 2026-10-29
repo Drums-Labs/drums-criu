@@ -225,6 +225,8 @@ extern bool rst_net_ns_in_userns(struct pstree_item *item);
 extern int prepare_userns_tree(bool before_root);
 extern int enter_pid_ns_in_userns(struct ns_id *ns);
 extern int create_net_ns_in_userns(struct ns_id *ns);
+extern int create_mnt_ns_in_userns(struct ns_id *ns);
+extern int userns_id_from_top(struct ns_id *ns, unsigned int id, bool uid, unsigned int *ret);
 extern int restore_task_userns_groups(struct pstree_item *item, CredsEntry *ce);
 extern int restore_task_userns(struct pstree_item *item);
 extern int restore_zombie_creds(TaskCoreEntry *tc);

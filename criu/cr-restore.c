@@ -61,6 +61,7 @@
 #include "compression.h"
 #include "mem.h"
 #include "mount.h"
+#include "mount-v2.h"
 #include "fsnotify.h"
 #include "pstree.h"
 #include "pageshare.h"
@@ -1836,6 +1837,9 @@ static int __restore_task_with_children(void *_arg)
 		goto err;
 
 	if (restore_task_uts_ipc_ns(current))
+		goto err;
+
+	if (restore_nested_proc_mounts(current))
 		goto err;
 
 	if (prepare_mappings(current))

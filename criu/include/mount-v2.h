@@ -232,5 +232,7 @@ struct sharing_group {
 
 extern int resolve_shared_mounts_v2(void);
 extern int prepare_mnt_ns_v2(void);
+struct pstree_item;
+extern int restore_nested_proc_mounts(struct pstree_item *item);
 
 #endif /* __CR_MOUNT_V2_H__ */
