@@ -737,28 +737,13 @@ void release_skopts(SkOptsEntry *soe)
 }
 
 /*
- * Without a net namespace of its own for the root task, the images keep no
- * net namespace for sockets and restore creates them in the one of criu. With
- * --nested-pidns a task may be in a nested net namespace, its sockets can't be
- * dumped then.
+ * The images keep the net namespace of every socket if the root task has a
+ * net namespace of its own, or, with --nested-pidns, if a task is in a
+ * nested one while the root task is in the one of criu.
  */
-static int check_socket_net_ns(int lfd)
+bool dump_sk_net_ns(void)
 {
-	struct ns_id *ns;
-
-	if (!opts.nested_pidns || (root_ns_mask & CLONE_NEWNET) || !has_nested_net_ns())
-		return 0;
-
-	ns = get_socket_ns(lfd);
-	if (!ns)
-		return -1;
-	if (ns->type == NS_OTHER) {
-		pr_err("Can't dump a socket of the nested net namespace %u, the root task is in the one of criu\n",
-		       ns->id);
-		return -1;
-	}
-
-	return 0;
+	return (root_ns_mask & CLONE_NEWNET) || (opts.nested_pidns && has_nested_net_ns());
 }
 
 int dump_socket(struct fd_parms *p, int lfd, FdinfoEntry *e)
@@ -767,9 +752,6 @@ int dump_socket(struct fd_parms *p, int lfd, FdinfoEntry *e)
 	const struct fdtype_ops *ops;
 
 	if (dump_xattr_security_selinux(lfd, e))
-		return -1;
-
-	if (check_socket_net_ns(lfd))
 		return -1;
 
 	if (dump_opt(lfd, SOL_SOCKET, SO_DOMAIN, &family))
@@ -1045,7 +1027,7 @@ int set_netns(uint32_t ns_id)
 	struct ns_id *ns;
 	int nsfd;
 
-	if (!(root_ns_mask & CLONE_NEWNET))
+	if (!rst_has_net_ns())
 		return 0;
 
 	if (ns_id == last_ns_id)

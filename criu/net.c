@@ -2151,7 +2151,7 @@ static bool rst_net_ns(struct ns_id *ns)
 	return ns->nd == &net_ns_desc && ((root_ns_mask & CLONE_NEWNET) || ns->user_ns);
 }
 
-static bool rst_has_net_ns(void)
+bool rst_has_net_ns(void)
 {
 	struct ns_id *ns;
 
@@ -3353,6 +3353,22 @@ static int __prepare_net_namespaces(void *unused)
 		close_safe(&nsid->net.nlsk);
 	}
 
+	/*
+	 * The root task is in the net namespace of criu: tasks and sockets
+	 * come back to it from the nested ones, see set_netns().
+	 */
+	if (!(root_ns_mask & CLONE_NEWNET)) {
+		nsid = net_get_root_ns();
+		if (!nsid) {
+			pr_err("No net namespace for the root task\n");
+			goto err;
+		}
+		nsid->net.nsfd_id = fdstore_add(root_ns);
+		close(root_ns);
+		if (nsid->net.nsfd_id < 0)
+			goto err;
+	}
+
 	close_service_fd(NS_FD_OFF);
 
 	return 0;
@@ -3372,7 +3388,8 @@ static int do_restore_task_net_ns(struct ns_id *nsid, struct pstree_item *curren
 {
 	int fd;
 
-	if (!rst_net_ns(nsid))
+	/* With nested ones, the one of criu is pinned too */
+	if (!rst_has_net_ns())
 		return 0;
 
 	fd = fdstore_get(nsid->net.nsfd_id);

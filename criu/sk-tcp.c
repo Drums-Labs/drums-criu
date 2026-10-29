@@ -63,6 +63,14 @@ static int tcp_repair_established(int fd, struct inet_sk_desc *sk)
 	int ret;
 	struct libsoccr_sk *socr;
 
+	/* Connections are locked in the net namespace of criu only */
+	if (!(root_ns_mask & CLONE_NEWNET) && sk->sd.sk_ns && sk->sd.sk_ns->type == NS_OTHER) {
+		pr_err("Can't dump the TCP connection %x of the nested net namespace %u, "
+		       "the root task is in the one of criu\n",
+		       sk->sd.ino, sk->sd.sk_ns->id);
+		return -1;
+	}
+
 	pr_info("\tTurning repair on for socket %x\n", sk->sd.ino);
 	/*
 	 * Keep the socket open in criu till the very end. In

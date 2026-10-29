@@ -95,6 +95,7 @@ static inline int sk_decode_shutdown(int val)
 #endif
 
 extern int set_netns(uint32_t ns_id);
+extern bool dump_sk_net_ns(void);
 
 #ifndef SIOCGSKNS
 #define SIOCGSKNS 0x894C /* get socket network namespace */

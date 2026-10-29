@@ -260,7 +260,7 @@ static struct inet_sk_desc *gen_uncon_sk(int lfd, const struct fd_parms *p, int 
 	socklen_t aux;
 	int ret;
 
-	if (root_ns_mask & CLONE_NEWNET) {
+	if (dump_sk_net_ns()) {
 		ns = get_socket_ns(lfd);
 		if (ns == NULL)
 			return NULL;

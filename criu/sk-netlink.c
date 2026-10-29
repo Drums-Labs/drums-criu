@@ -146,7 +146,7 @@ static int dump_one_netlink_fd(int lfd, u32 id, const struct fd_parms *p)
 		int val;
 		socklen_t aux = sizeof(val);
 
-		if (root_ns_mask & CLONE_NEWNET) {
+		if (dump_sk_net_ns()) {
 			nsid = get_socket_ns(lfd);
 			if (nsid == NULL)
 				return -1;
