@@ -2322,11 +2322,16 @@ ext:
 			if (rm_parent_dirs(mntns_root, rfi->path, level))
 				goto err;
 		}
-
-		mutex_unlock(remap_open_lock);
 	}
+	/*
+	 * reg_file_info lives in shared memory (COLLECT_SHARED) and rfi->path
+	 * may point at this task's own static tmp_path: put the shared path back
+	 * before another task can take remap_open_lock and read it.
+	 */
 	if (orig_path)
 		rfi->path = orig_path;
+	if (rfi->remap)
+		mutex_unlock(remap_open_lock);
 
 	if (restore_fown(tmp, rfi->rfe->fown)) {
 		close(tmp);
@@ -2335,6 +2340,8 @@ ext:
 
 	return tmp;
 err:
+	if (orig_path)
+		rfi->path = orig_path;
 	if (rfi->remap)
 		mutex_unlock(remap_open_lock);
 	close_safe(&tmp);
