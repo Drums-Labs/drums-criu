@@ -2056,8 +2056,9 @@ static int dump_nested_pid_ns(struct ns_id *ns)
 	struct cr_img *img;
 	int ret;
 
-	e.has_parent_id = e.has_init_pid = e.has_level = true;
+	e.has_parent_id = e.has_level = true;
 	e.parent_id = ns->pid.parent->id;
+	e.has_init_pid = ns->pid.init_pid != 0;
 	e.init_pid = ns->pid.init_pid;
 	e.level = ns->pid.level;
 
@@ -2144,23 +2145,92 @@ out:
 	return ret;
 }
 
-/* A task that called unshare(CLONE_NEWPID) has other pid_for_children */
-static int check_pid_for_children(pid_t pid)
+/*
+ * The pid namespace in which a task creates its children, if it is not its
+ * own one. After unshare(CLONE_NEWPID) the namespace has no init until the
+ * task forks, and /proc has no link for it yet. After setns() it is one of
+ * the pid namespaces of the tree. The other threads of the task must create
+ * their children in their own pid namespace.
+ */
+static int collect_pid_for_children(struct pstree_item *item, unsigned int level)
 {
-	struct stat st_ns, st_ch;
-	int dir;
+	pid_t pid = item->pid->real;
+	struct ns_id *own, *ns;
+	char path[64];
+	int dir, i;
+
+	own = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+	BUG_ON(!own);
 
 	dir = open_pid_proc(pid);
 	if (dir < 0)
 		return -1;
 
-	if (fstatat(dir, "ns/pid", &st_ns, 0) || fstatat(dir, "ns/pid_for_children", &st_ch, 0)) {
-		pr_perror("Can't stat the pid namespaces of %d", pid);
-		return -1;
+	for (i = 0; i < item->nr_threads; i++) {
+		pid_t tid = item->threads[i].real;
+		struct stat st;
+
+		snprintf(path, sizeof(path), "task/%d/ns/pid_for_children", tid);
+		if (fstatat(dir, path, &st, 0)) {
+			if (errno != ENOENT) {
+				pr_perror("Can't stat the pid namespace for children of %d", tid);
+				return -1;
+			}
+			st.st_ino = 0;
+		}
+
+		if (st.st_ino == own->kid)
+			continue;
+
+		if (tid != pid) {
+			pr_err("Thread %d of %d has a pid namespace for children other than its own, not supported\n",
+			       tid, pid);
+			return -1;
+		}
+
+		if (st.st_ino) {
+			ns = lookup_ns_by_kid(st.st_ino, &pid_ns_desc);
+			if (!ns || ns->type != NS_OTHER) {
+				pr_err("The pid namespace for children of %d has no tasks in the tree\n", pid);
+				return -1;
+			}
+		} else {
+			ns = xzalloc(sizeof(*ns));
+			if (!ns)
+				return -1;
+			ns->type = NS_OTHER;
+			ns->ns_populated = true;
+			nsid_add(ns, &pid_ns_desc, ns_next_id++, pid);
+			ns->pid.parent = own;
+			ns->pid.level = level + 1;
+			pr_info("Pid namespace %u: unshared by %d, no init yet, level %u, parent %u\n", ns->id, pid,
+				ns->pid.level, own->id);
+		}
+
+		item->ids->has_pid_for_children_ns_id = true;
+		item->ids->pid_for_children_ns_id = ns->id;
+		pr_info("Task %d creates its children in pid namespace %u\n", pid, ns->id);
 	}
 
-	if (st_ns.st_ino != st_ch.st_ino) {
-		pr_err("Task %d has a pid namespace for children other than its own, not supported\n", pid);
+	return 0;
+}
+
+/* The pid namespace for children of a task is its own or nested in it */
+static int check_pid_for_children(struct pstree_item *item)
+{
+	struct ns_id *own, *ns, *p;
+
+	if (!item->ids || !item->ids->has_pid_for_children_ns_id)
+		return 0;
+
+	own = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
+	ns = lookup_ns_by_id(item->ids->pid_for_children_ns_id, &pid_ns_desc);
+	BUG_ON(!own || !ns);
+
+	for (p = ns; p && p != own; p = p->pid.parent)
+		;
+	if (!p) {
+		pr_err("The pid namespace for children of %d is not nested in its own\n", item->pid->real);
 		return -1;
 	}
 
@@ -2171,8 +2241,10 @@ static int check_pid_for_children(pid_t pid)
  * With --nested-pidns, find the tree of pid namespaces nested below
  * the one of the root task. Every nested pid namespace must have its
  * init in the tree, created by a task of the parent pid namespace,
- * and the other tasks in it must be children of tasks in it too, so
- * restore can create every pid namespace with its init. Run after
+ * and the other tasks in it must be children of tasks in it too, or
+ * of tasks that create their children in it (pid_for_children), so
+ * restore can create every pid namespace with its init. A pid
+ * namespace for children without an init is kept too. Run after
  * collect_pstree_ids().
  */
 int collect_nested_pid_namespaces(void)
@@ -2227,7 +2299,7 @@ int collect_nested_pid_namespaces(void)
 			continue;
 		}
 
-		if (check_pid_for_children(pid))
+		if (collect_pid_for_children(item, level))
 			return -1;
 
 		ns = lookup_ns_by_id(item->ids->pid_ns_id, &pid_ns_desc);
@@ -2272,7 +2344,9 @@ int collect_nested_pid_namespaces(void)
 			ns->pid.init_pid = di->ns_pid[root_levels - 1];
 			pr_info("Pid namespace %u: init %d (%d), level %u, parent %u\n", ns->id, ns->pid.init_pid, pid,
 				level, pns->id);
-		} else if (parent->ids->pid_ns_id != item->ids->pid_ns_id) {
+		} else if (parent->ids->pid_ns_id != item->ids->pid_ns_id &&
+			   (!parent->ids->has_pid_for_children_ns_id ||
+			    parent->ids->pid_for_children_ns_id != item->ids->pid_ns_id)) {
 			pr_err("Task %d is in a nested pid namespace, but neither its init nor a child of a task in it\n",
 			       pid);
 			return -1;
@@ -2282,11 +2356,18 @@ int collect_nested_pid_namespaces(void)
 	for (ns = ns_ids; ns != NULL; ns = ns->next) {
 		if (ns->nd != &pid_ns_desc || ns->type != NS_OTHER)
 			continue;
+		/* Unshared, the task that made it will create its init */
+		if (!ns->kid)
+			continue;
 		if (!ns->pid.init_pid) {
 			pr_err("Can't dump a nested pid namespace without the process init\n");
 			return -1;
 		}
 	}
+
+	for_each_pstree_item(item)
+		if (item->pid->state != TASK_DEAD && check_pid_for_children(item))
+			return -1;
 
 	return 0;
 }
