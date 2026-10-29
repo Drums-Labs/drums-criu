@@ -205,6 +205,7 @@ TST_NOFILE	:=				\
 		userns_nested02			\
 		userns_netns01			\
 		userns_zombie01			\
+		userns_chrome01			\
 		userns_seccomp01		\
 		userns_sk01			\
 		userns_utsipc01			\
@@ -681,6 +682,8 @@ userns_netns01:		CFLAGS += -DVARIANT=3
 userns_netns01:		LDLIBS += -pthread
 userns_zombie01:	CFLAGS += -DVARIANT=4
 userns_zombie01:	LDLIBS += -pthread
+userns_chrome01:	CFLAGS += -DVARIANT=10
+userns_chrome01:	LDLIBS += -pthread
 userns_seccomp01:	CFLAGS += -DVARIANT=5
 userns_seccomp01:	LDLIBS += -pthread
 userns_sk01:		CFLAGS += -DVARIANT=6

@@ -162,6 +162,17 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  * compare, and after restore both containers use their sockets, mounts
  * and proc, and the inner one checks its filter.
  *
+ * VARIANT 10 (userns_chrome01): the namespaces of the Chrome (and Electron)
+ * sandbox. Chrome clones its zygote with CLONE_NEWUSER, CLONE_NEWPID and
+ * CLONE_NEWNET, and the zygote then unshares a second user namespace, so the
+ * first one is left with no task but still owns the pid and net namespaces.
+ *   Z   init of P1 and in N1, both owned by UA (owner 1000, "0 1000 1",
+ *       setgroups deny); Z unshares UB nested in UA ("0 0 1", written by Z
+ *       itself), so no task is in UA. It has a thread.
+ *   R1  child of Z, init of P2 owned by UB, own session, with a thread
+ *   R2  child of Z, init of P3 owned by UB, own session, with a thread
+ *   K   child of Z in P1, own session, with a thread
+ *
  * T reads, for every task, which mount namespace it is in and its owner,
  * and the mounts under D in its mountinfo (mount point, root, type,
  * source, options and propagation, with the peer groups by label). After
@@ -204,6 +215,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #elif VARIANT == 9
 #define NR_TASKS 5
 #define NR_READY 2
+#elif VARIANT == 10
+#define NR_TASKS 5
+#define NR_READY 4
 #endif
 
 /* The tasks that answer requests of T after restore, see serve() */
@@ -1892,6 +1906,69 @@ static int check_before(void)
 static int check_after(void)
 {
 	return check_containers("after C/R");
+}
+#endif
+
+#if VARIANT == 10
+static void write_self(const char *name, const char *str)
+{
+	char path[64];
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/self/%s", name);
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		die(path);
+	if (write(fd, str, strlen(str)) != (ssize_t)strlen(str))
+		die(path);
+	close(fd);
+}
+
+static void run_r(void)
+{
+	if (getpid() != 1)
+		die("R is not an init");
+	if (setsid() < 0)
+		die("setsid");
+	start_thread();
+	ready_and_sleep();
+}
+
+static void run_z(void)
+{
+	int i;
+
+	if (getpid() != 1)
+		die("Z is not an init");
+	/* The second user namespace of the zygote: Z maps its own uid and gid, as Chrome does */
+	if (unshare(CLONE_NEWUSER))
+		die("unshare(CLONE_NEWUSER)");
+	/* setresuid() in clone_userns() made Z not dumpable, its /proc files would be root's */
+	if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+		die("PR_SET_DUMPABLE");
+	write_self("uid_map", "0 0 1");
+	write_self("gid_map", "0 0 1");
+	for (i = 0; i < 2; i++) {
+		pid_t r = spawn(CLONE_NEWPID);
+
+		if (r < 0)
+			die("clone");
+		if (r == 0)
+			run_r();
+	}
+	fork_session(1, 0);
+	start_thread();
+	ready_and_sleep();
+}
+
+static pid_t make_tree(void)
+{
+	return clone_userns(1000, "0 1000 1", "0 1000 1", 1, CLONE_NEWPID | CLONE_NEWNET, run_z);
+}
+
+static int check_after(void)
+{
+	return 0;
 }
 #endif
 
