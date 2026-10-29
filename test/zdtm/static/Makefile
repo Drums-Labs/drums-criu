@@ -201,6 +201,9 @@ TST_NOFILE	:=				\
 		pidns_nested04			\
 		pidns_unshare01			\
 		pidns_unshare02			\
+		userns_nested01			\
+		userns_nested02			\
+		userns_netns01			\
 		session02			\
 		session03			\
 		socket-ext			\
@@ -665,6 +668,11 @@ pidns_nested04:		LDLIBS += -pthread
 pidns_unshare01:	LDLIBS += -pthread
 pidns_unshare02:	CFLAGS += -DNO_CHILDREN
 pidns_unshare02:	LDLIBS += -pthread
+userns_nested01:	LDLIBS += -pthread
+userns_nested02:	CFLAGS += -DVARIANT=2
+userns_nested02:	LDLIBS += -pthread
+userns_netns01:		CFLAGS += -DVARIANT=3
+userns_netns01:		LDLIBS += -pthread
 rlimits01:		LDLIBS += -pthread
 pthread00-pac:		CFLAGS += ${PAC_CFLAGS}
 pthread00-pac:		LDLIBS += -pthread
