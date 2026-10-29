@@ -1,0 +1,4 @@
+#!/bin/bash
+# Load the profile of the test (see change_profile() in userns_nested01.c) if there is AppArmor
+test -d /sys/kernel/security/apparmor || exit 0
+apparmor_parser -r `dirname $0`/apparmor.profile

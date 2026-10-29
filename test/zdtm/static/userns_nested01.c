@@ -174,6 +174,8 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *       which UA and UB map only 1000.
  *   R1  child of Z, init of P2 owned by UB, own session, with a thread
  *   R2  child of Z, init of P3 owned by UB, own session, with a thread
+ *   With AppArmor, R1 and R2 are in the profile criu_test, as Chrome is in
+ *   its own.
  *   K   child of Z in P1, own session, with a thread
  *
  * T reads, for every task, which mount namespace it is in and its owner,
@@ -1934,12 +1936,33 @@ static void write_self(const char *name, const char *str)
 	close(fd);
 }
 
+/*
+ * Chrome runs in an AppArmor profile of its own: with AppArmor, R1 and R2 go
+ * to the one of the test (apparmor.profile, loaded by the checkskip). criu
+ * sets it from a proc of an outer pid namespace than the one of R.
+ */
+static void change_profile(void)
+{
+	const char *cmd = "changeprofile criu_test";
+	int fd;
+
+	if (access("/sys/kernel/security/apparmor", F_OK))
+		return;
+	fd = open("/proc/thread-self/attr/current", O_WRONLY);
+	if (fd < 0)
+		die("open attr/current");
+	if (write(fd, cmd, strlen(cmd)) != (ssize_t)strlen(cmd))
+		die("changeprofile criu_test");
+	close(fd);
+}
+
 static void run_r(void)
 {
 	if (getpid() != 1)
 		die("R is not an init");
 	if (setsid() < 0)
 		die("setsid");
+	change_profile();
 	start_thread();
 	ready_and_sleep();
 }
@@ -2242,6 +2265,13 @@ static int snap_ns(struct snap *s, pid_t pid)
 	if ((l = net_info(pid, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
+#if VARIANT == 10
+	if (!access("/sys/kernel/security/apparmor", F_OK)) {
+		if ((l = read_file_line(pid, "attr/current", out + len, sizeof(out) - len)) < 0)
+			return -1;
+		len += l;
+	}
+#endif
 maps:
 	if ((l = read_file_line(pid, "uid_map", out + len, sizeof(out) - len)) < 0)
 		return -1;
