@@ -22,6 +22,11 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/utsname.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -114,6 +119,20 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  * connect to their listener, read the queued bytes and exchange a
  * datagram on the abstract name.
  *
+ * VARIANT 7 (userns_utsipc01): uts and ipc namespaces owned by nested user
+ * namespaces.
+ *   C1  init of P1, in UC (owner 0, "0 100000 65536"), in a uts namespace
+ *       and an ipc namespace owned by UC, with a thread. Its ipc namespace
+ *       has a shm segment with data, a message queue with two messages, a
+ *       semaphore set and kernel/msgmax changed.
+ *   C2  child of C1 in another uts namespace owned by UC, same ipc
+ *   C3  child of C1 in UD nested in UC ("0 0 1000"), with its own uts and
+ *       ipc namespaces owned by UD and its own shm segment
+ * T reads, for every task, the hostname and domainname of its uts
+ * namespace, and the ipc objects (/proc/sysvipc, the shm data, the queue
+ * sizes, the semaphore values) and kernel/msgmax of its ipc namespace, from
+ * a child of T in those namespaces.
+ *
  * T reads, for every task and thread: NSpid, NSpgid, NSsid, State, Uid, Gid
  * and Groups; for every task: uid_map, gid_map, setgroups, which user, pid
  * and net namespaces it shares with the others, the parent of its user
@@ -140,6 +159,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #elif VARIANT == 6
 #define NR_TASKS 3
 #define NR_READY 2
+#elif VARIANT == 7
+#define NR_TASKS 4
+#define NR_READY 3
 #endif
 
 /* The tasks that answer requests of T after restore, see serve() */
@@ -1115,6 +1137,223 @@ static int snap_sockets(struct snap *s, pid_t pid)
 	snprintf(out + len, sizeof(out) - len, "\n");
 	return snap_add(s, out);
 }
+#elif VARIANT == 7
+static void set_uts(const char *host, const char *dom)
+{
+	if (sethostname(host, strlen(host)) || setdomainname(dom, strlen(dom)))
+		die("set uts names");
+}
+
+static void make_shm(key_t key, const char *data)
+{
+	int id;
+	char *p;
+
+	id = shmget(key, 4096, IPC_CREAT | 0640);
+	if (id < 0)
+		die("shmget");
+	p = shmat(id, NULL, 0);
+	if (p == (void *)-1)
+		die("shmat");
+	strcpy(p, data);
+	shmdt(p);
+}
+
+static void make_ipc(void)
+{
+	struct {
+		long type;
+		char text[16];
+	} m = { 1, "first" };
+	unsigned short vals[3] = { 3, 0, 7 };
+	int q, sem, fd;
+
+	make_shm(0x1234, "shm of C1");
+
+	q = msgget(0x2345, IPC_CREAT | 0600);
+	if (q < 0 || msgsnd(q, &m, sizeof(m.text), 0))
+		die("msg");
+	m.type = 2;
+	strcpy(m.text, "second");
+	if (msgsnd(q, &m, sizeof(m.text), 0))
+		die("msgsnd");
+
+	sem = semget(0x3456, 3, IPC_CREAT | 0660);
+	if (sem < 0 || semctl(sem, 0, SETALL, vals))
+		die("sem");
+
+	fd = open("/proc/sys/kernel/msgmax", O_WRONLY);
+	if (fd < 0 || write(fd, "12345", 5) != 5)
+		die("msgmax");
+	close(fd);
+}
+
+static void run_c3(void)
+{
+	if (unshare(CLONE_NEWUTS | CLONE_NEWIPC))
+		die("unshare");
+	set_uts("c3-host", "c3-domain");
+	make_shm(0x1234, "shm of C3");
+	ready_and_sleep();
+}
+
+static void run_c1(void)
+{
+	pid_t c2;
+
+	if (getpid() != 1)
+		die("C1 is not an init");
+	set_uts("c1-host", "c1-domain");
+	make_ipc();
+
+	c2 = spawn(CLONE_NEWUTS);
+	if (c2 < 0)
+		die("clone");
+	if (c2 == 0) {
+		set_uts("c2-host", "c2-domain");
+		ready_and_sleep();
+	}
+	clone_userns(0, "0 0 1000", "0 0 1000", 0, 0, run_c3);
+	start_thread();
+	ready_and_sleep();
+}
+
+static pid_t make_tree(void)
+{
+	return clone_userns(0, "0 100000 65536", "0 100000 65536", 0, CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC,
+			    run_c1);
+}
+
+static int check_after(void)
+{
+	return 0;
+}
+
+/* The columns @cols (a bit mask) of /proc/sysvipc/<name> */
+static int sysvipc_info(const char *name, unsigned int cols, char *out, size_t size)
+{
+	char path[64], line[512];
+	int len = 0, first = 1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/sysvipc/%s", name);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	len += snprintf(out + len, size - len, " %s=[", name);
+	while (fgets(line, sizeof(line), f)) {
+		char *tok, *save;
+		int c = 0;
+
+		if (first) {
+			first = 0;
+			continue;
+		}
+		for (tok = strtok_r(line, " \t\n", &save); tok; tok = strtok_r(NULL, " \t\n", &save), c++)
+			if (c < 32 && (cols & (1u << c)))
+				len += snprintf(out + len, size - len, "%s%s", c ? " " : "", tok);
+		len += snprintf(out + len, size - len, ";");
+	}
+	fclose(f);
+	len += snprintf(out + len, size - len, "]");
+	return len;
+}
+
+/* Run in the uts and ipc namespaces of a task */
+static int uts_ipc_dump(char *out, size_t size)
+{
+	struct msqid_ds mq;
+	struct utsname u;
+	unsigned short vals[3];
+	char buf[64] = {};
+	int len, l, id, fd;
+	char *p;
+
+	if (uname(&u))
+		return -1;
+	len = snprintf(out, size, " host=%s dom=%s", u.nodename, u.domainname);
+
+	/*
+	 * Not the pids and the times: shm "key shmid perms size nattch uid gid
+	 * cuid cgid", msg "key msqid perms cbytes qnum uid gid cuid cgid", sem
+	 * "key semid perms nsems uid gid cuid cgid".
+	 */
+	if ((l = sysvipc_info("shm", 0x7cf, out + len, size - len)) < 0)
+		return -1;
+	len += l;
+	if ((l = sysvipc_info("msg", 0x79f, out + len, size - len)) < 0)
+		return -1;
+	len += l;
+	if ((l = sysvipc_info("sem", 0xff, out + len, size - len)) < 0)
+		return -1;
+	len += l;
+
+	id = shmget(0x1234, 0, 0);
+	if (id >= 0) {
+		p = shmat(id, NULL, SHM_RDONLY);
+		if (p == (void *)-1)
+			return -1;
+		len += snprintf(out + len, size - len, " shmdata=%.32s", p);
+		shmdt(p);
+	}
+	id = msgget(0x2345, 0);
+	if (id >= 0) {
+		if (msgctl(id, IPC_STAT, &mq))
+			return -1;
+		len += snprintf(out + len, size - len, " msgq=%lu/%lu", (unsigned long)mq.msg_qnum,
+				(unsigned long)mq.msg_cbytes);
+	}
+	id = semget(0x3456, 0, 0);
+	if (id >= 0) {
+		if (semctl(id, 0, GETALL, vals))
+			return -1;
+		len += snprintf(out + len, size - len, " sem=%d,%d,%d", vals[0], vals[1], vals[2]);
+	}
+
+	fd = open("/proc/sys/kernel/msgmax", O_RDONLY);
+	if (fd < 0 || read(fd, buf, sizeof(buf) - 1) <= 0)
+		return -1;
+	close(fd);
+	buf[strcspn(buf, "\n")] = 0;
+	len += snprintf(out + len, size - len, " msgmax=%s", buf);
+	return len;
+}
+
+static int uts_ipc_info(pid_t pid, char *out, size_t size)
+{
+	char path[64], buf[2048];
+	int p[2], status, len = -1;
+	pid_t c;
+
+	if (pipe(p))
+		return -1;
+	c = fork();
+	if (c < 0)
+		return -1;
+	if (c == 0) {
+		int fd, n;
+
+		snprintf(path, sizeof(path), "/proc/%d/ns/uts", pid);
+		fd = open(path, O_RDONLY);
+		if (fd < 0 || setns(fd, CLONE_NEWUTS))
+			_exit(1);
+		snprintf(path, sizeof(path), "/proc/%d/ns/ipc", pid);
+		fd = open(path, O_RDONLY);
+		if (fd < 0 || setns(fd, CLONE_NEWIPC))
+			_exit(1);
+		n = uts_ipc_dump(buf, sizeof(buf));
+		if (n < 0 || write(p[1], buf, n + 1) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	close(p[1]);
+	if (read(p[0], buf, sizeof(buf)) > 0)
+		len = snprintf(out, size, "%s", buf);
+	close(p[0]);
+	if (waitpid(c, &status, 0) != c || status)
+		return -1;
+	return len;
+}
 #endif
 
 #if VARIANT != 5
@@ -1323,7 +1562,7 @@ static int __attribute__((unused)) pfc_info(pid_t pid, char *out, size_t size)
 
 static int snap_ns(struct snap *s, pid_t pid)
 {
-	char out[2048];
+	char out[8192];
 	int len, l, zombie;
 
 	zombie = is_zombie(pid);
@@ -1344,6 +1583,17 @@ static int snap_ns(struct snap *s, pid_t pid)
 	}
 #if VARIANT >= 4
 	if ((l = pfc_info(pid, out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
+#endif
+#if VARIANT >= 7
+	if ((l = ns_info(pid, "uts", 1, 0, out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
+	if ((l = ns_info(pid, "ipc", 1, 0, out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
+	if ((l = uts_ipc_info(pid, out + len, sizeof(out) - len)) < 0)
 		return -1;
 	len += l;
 #endif
