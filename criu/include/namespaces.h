@@ -182,6 +182,7 @@ extern struct collect_image_info nsfile_cinfo;
 extern int walk_namespaces(struct ns_desc *nd, int (*cb)(struct ns_id *, void *), void *oarg);
 extern int collect_namespaces(bool for_dump);
 extern int collect_nested_pid_namespaces(void);
+extern int collect_user_ns_tree(void);
 extern int read_nested_pid_ns_img(void);
 extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i);
 extern int collect_mnt_namespaces(bool for_dump);

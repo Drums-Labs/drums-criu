@@ -2110,6 +2110,9 @@ int cr_dump_tasks(pid_t pid)
 	if (collect_pstree_ids())
 		goto err;
 
+	if (opts.nested_pidns && collect_user_ns_tree())
+		goto err;
+
 	if (opts.nested_pidns && collect_nested_pid_namespaces())
 		goto err;
 

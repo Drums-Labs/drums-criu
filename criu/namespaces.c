@@ -14,6 +14,8 @@
 #include <limits.h>
 #include <errno.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <stdio.h>
 
 #include "page.h"
 #include "rst-malloc.h"
@@ -476,7 +478,8 @@ static unsigned int generate_ns_id(int pid, unsigned int kid, struct ns_desc *nd
 			pr_info("Will take %s namespace in the image\n", nd->str);
 			root_ns_mask |= nd->cflag;
 			type = NS_ROOT;
-		} else if ((nd->cflag & ~CLONE_SUBNS) && !(nd == &pid_ns_desc && opts.nested_pidns)) {
+		} else if ((nd->cflag & ~CLONE_SUBNS) &&
+			   !(opts.nested_pidns && (nd == &pid_ns_desc || nd == &user_ns_desc))) {
 			pr_err("Can't dump nested %s namespace for %d\n", nd->str, pid);
 			return 0;
 		}
@@ -841,15 +844,10 @@ gid_t userns_gid(gid_t gid)
 	return userns_id(gid, e->gid_map, e->n_gid_map);
 }
 
-static int parse_id_map(pid_t pid, char *name, UidGidExtent ***pb_exts)
+static int parse_id_map_file(FILE *f, UidGidExtent ***pb_exts)
 {
 	UidGidExtent *extents = NULL;
 	int len = 0, size = 0, ret, i;
-	FILE *f;
-
-	f = fopen_proc(pid, "%s", name);
-	if (f == NULL)
-		return -1;
 
 	ret = -1;
 	while (1) {
@@ -881,8 +879,6 @@ static int parse_id_map(pid_t pid, char *name, UidGidExtent ***pb_exts)
 		len++;
 	}
 
-	fclose(f);
-
 	if (ret)
 		goto err;
 
@@ -902,6 +898,21 @@ static int parse_id_map(pid_t pid, char *name, UidGidExtent ***pb_exts)
 err:
 	xfree(extents);
 	return -1;
+}
+
+static int parse_id_map(pid_t pid, char *name, UidGidExtent ***pb_exts)
+{
+	FILE *f;
+	int ret;
+
+	f = fopen_proc(pid, "%s", name);
+	if (f == NULL)
+		return -1;
+
+	ret = parse_id_map_file(f, pb_exts);
+	fclose(f);
+
+	return ret;
 }
 
 int collect_user_ns(struct ns_id *ns, void *oarg)
@@ -1062,8 +1073,12 @@ int dump_user_ns(pid_t pid, int ns_id)
 	return 0;
 }
 
+static void free_userns_tree(void);
+
 void free_userns_data(void)
 {
+	free_userns_tree();
+
 	if (userns_entry.n_uid_map > 0) {
 		xfree(userns_entry.uid_map[0]);
 		xfree(userns_entry.uid_map);
@@ -2389,4 +2404,593 @@ int collect_nested_pid_namespaces(void)
 			return -1;
 
 	return 0;
+}
+
+#ifndef NS_GET_OWNER_UID
+#define NS_GET_OWNER_UID _IO(NSIO, 0x4)
+#endif
+
+/*
+ * The tree of user namespaces of the dumped tasks (--nested-pidns): the
+ * one of the root task, and below it the ones that tasks are in, that own
+ * a namespace of the tree, or that are between those.
+ */
+struct userns_node {
+	unsigned int kid;
+	unsigned int id;
+	int fd;
+	pid_t pid; /* a task in it, if any */
+	struct userns_node *parent;
+	struct userns_node *next;
+	UsernsEntry *e;
+};
+
+static struct userns_node *userns_tree;
+
+static struct userns_node *lookup_userns_node(unsigned int kid)
+{
+	struct userns_node *n;
+
+	for (n = userns_tree; n != NULL; n = n->next)
+		if (n->kid == kid)
+			return n;
+
+	return NULL;
+}
+
+static struct userns_node *alloc_userns_node(int fd, unsigned int kid)
+{
+	struct userns_node *n;
+
+	n = xzalloc(sizeof(*n));
+	if (!n)
+		return NULL;
+	n->e = xmalloc(sizeof(*n->e));
+	if (!n->e) {
+		xfree(n);
+		return NULL;
+	}
+	userns_entry__init(n->e);
+	n->fd = fd;
+	n->kid = kid;
+
+	return n;
+}
+
+static void free_userns_node(struct userns_node *n)
+{
+	UsernsEntry *e = n->e;
+	int i;
+
+	close_safe(&n->fd);
+	if (e->n_uid_map > 0)
+		xfree(e->uid_map[0]);
+	xfree(e->uid_map);
+	if (e->n_gid_map > 0)
+		xfree(e->gid_map[0]);
+	xfree(e->gid_map);
+	xfree(e->owned_pidns_ids);
+	for (i = 0; i < e->n_owned_ns; i++)
+		xfree(e->owned_ns[i]);
+	xfree(e->owned_ns);
+	xfree(e);
+	xfree(n);
+}
+
+static void free_userns_tree(void)
+{
+	struct userns_node *n;
+
+	while (userns_tree) {
+		n = userns_tree;
+		userns_tree = n->next;
+		free_userns_node(n);
+	}
+}
+
+/*
+ * Find the node of the user namespace of @fd, adding it and the ones
+ * between it and the tree. @fd is taken. *ret is NULL if the user
+ * namespace is not nested in the one of the root task.
+ */
+static int add_userns_node(int fd, struct userns_node **ret)
+{
+	struct userns_node *chain = NULL, *last = NULL, *n;
+	struct stat st;
+	int pfd;
+
+	while (1) {
+		if (fstat(fd, &st)) {
+			pr_perror("Can't stat a user namespace");
+			close(fd);
+			goto err;
+		}
+
+		n = lookup_userns_node(st.st_ino);
+		if (n) {
+			close(fd);
+			break;
+		}
+
+		n = alloc_userns_node(fd, st.st_ino);
+		if (!n) {
+			close(fd);
+			goto err;
+		}
+		if (last) {
+			last->parent = n;
+			last->next = n;
+		} else
+			chain = n;
+		last = n;
+
+		pfd = ioctl(fd, NS_GET_PARENT);
+		if (pfd < 0) {
+			if (errno != EPERM) {
+				pr_perror("Can't get the parent of a user namespace");
+				goto err;
+			}
+			/* The top one for criu, the tree is not above it */
+			n = NULL;
+			break;
+		}
+		fd = pfd;
+	}
+
+	if (!n) {
+		while (chain) {
+			n = chain;
+			chain = n->next;
+			free_userns_node(n);
+		}
+		*ret = NULL;
+		return 0;
+	}
+
+	if (last) {
+		last->parent = n;
+		last->next = userns_tree;
+		userns_tree = chain;
+		n = chain;
+	}
+	*ret = n;
+	return 0;
+err:
+	while (chain) {
+		n = chain;
+		chain = n->next;
+		free_userns_node(n);
+	}
+	return -1;
+}
+
+/* Open a namespace of the tree by a task in it, -2 if it is not there */
+static int open_tree_ns(struct ns_id *ns)
+{
+	struct stat st;
+	int fd;
+
+	fd = open_proc(ns->ns_pid, "ns/%s", ns->nd->str);
+	if (fd < 0)
+		return -1;
+
+	if (fstat(fd, &st)) {
+		pr_perror("Can't stat the %s namespace of %d", ns->nd->str, ns->ns_pid);
+		close(fd);
+		return -1;
+	}
+
+	if (st.st_ino != ns->kid) {
+		close(fd);
+		return -2;
+	}
+
+	return fd;
+}
+
+static int add_owned_ns(struct userns_node *n, struct ns_id *ns)
+{
+	UsernsEntry *e = n->e;
+
+	if (ns->nd == &pid_ns_desc) {
+		if (xrealloc_safe(&e->owned_pidns_ids, (e->n_owned_pidns_ids + 1) * sizeof(*e->owned_pidns_ids)))
+			return -1;
+		e->owned_pidns_ids[e->n_owned_pidns_ids++] = ns->id;
+	} else {
+		UsernsOwnedNs *o;
+
+		if (xrealloc_safe(&e->owned_ns, (e->n_owned_ns + 1) * sizeof(*e->owned_ns)))
+			return -1;
+		o = xmalloc(sizeof(*o));
+		if (!o)
+			return -1;
+		userns_owned_ns__init(o);
+		o->type = (char *)ns->nd->str;
+		o->id = ns->id;
+		e->owned_ns[e->n_owned_ns++] = o;
+	}
+
+	return 0;
+}
+
+#define USERNS_MAP_BUF 16384
+
+struct userns_info {
+	unsigned int owner_uid;
+	char uid_map[USERNS_MAP_BUF];
+	char gid_map[USERNS_MAP_BUF];
+	char setgroups[16];
+};
+
+static int read_self_file(const char *name, char *buf, size_t size)
+{
+	size_t len = 0;
+	ssize_t ret;
+	int fd;
+
+	fd = openat(get_service_fd(PROC_FD_OFF), name, O_RDONLY);
+	if (fd < 0) {
+		pr_perror("Can't open %s", name);
+		return -1;
+	}
+
+	while (len < size - 1) {
+		ret = read(fd, buf + len, size - 1 - len);
+		if (ret < 0) {
+			pr_perror("Can't read %s", name);
+			close(fd);
+			return -1;
+		}
+		if (ret == 0)
+			break;
+		len += ret;
+	}
+	buf[len] = '\0';
+	close(fd);
+
+	return 0;
+}
+
+/*
+ * Read the owner, the maps and setgroups of a nested user namespace as
+ * seen from its parent: from a child of criu that enters the parent,
+ * asks for the owner, then enters the user namespace itself, where
+ * /proc/self/uid_map shows the map as seen from the parent. The user
+ * namespace may have no task.
+ */
+static int read_nested_userns_info(struct userns_node *n, unsigned int criu_kid, struct userns_info *info)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	if (pid < 0) {
+		pr_perror("Can't fork");
+		return -1;
+	}
+
+	if (pid == 0) {
+		if (n->parent->kid != criu_kid && setns(n->parent->fd, CLONE_NEWUSER)) {
+			pr_perror("Can't enter the parent of user namespace %u", n->id);
+			_exit(1);
+		}
+		if (ioctl(n->fd, NS_GET_OWNER_UID, &info->owner_uid)) {
+			pr_perror("Can't get the owner of user namespace %u", n->id);
+			_exit(1);
+		}
+		if (setns(n->fd, CLONE_NEWUSER)) {
+			pr_perror("Can't enter user namespace %u", n->id);
+			_exit(1);
+		}
+		if (read_self_file("self/uid_map", info->uid_map, sizeof(info->uid_map)) ||
+		    read_self_file("self/gid_map", info->gid_map, sizeof(info->gid_map)) ||
+		    read_self_file("self/setgroups", info->setgroups, sizeof(info->setgroups)))
+			_exit(1);
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid) {
+		pr_perror("Can't wait for %d", pid);
+		return -1;
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+		pr_err("Can't read user namespace %u\n", n->id);
+		return -1;
+	}
+
+	return 0;
+}
+
+static int parse_id_map_buf(char *buf, UidGidExtent ***pb_exts)
+{
+	FILE *f;
+	int ret;
+
+	if (!buf[0]) {
+		*pb_exts = NULL;
+		return 0;
+	}
+
+	f = fmemopen(buf, strlen(buf), "r");
+	if (!f) {
+		pr_perror("Can't open an id map buffer");
+		return -1;
+	}
+	ret = parse_id_map_file(f, pb_exts);
+	fclose(f);
+
+	return ret;
+}
+
+static int read_top_userns_info(struct userns_node *n, struct userns_info *info)
+{
+	FILE *f;
+
+	if (ioctl(n->fd, NS_GET_OWNER_UID, &info->owner_uid)) {
+		pr_perror("Can't get the owner of user namespace %u", n->id);
+		return -1;
+	}
+
+	f = fopen_proc(n->pid, "setgroups");
+	if (!f)
+		return -1;
+	if (!fgets(info->setgroups, sizeof(info->setgroups), f))
+		info->setgroups[0] = '\0';
+	fclose(f);
+
+	return 0;
+}
+
+static int get_userns_info(struct userns_node *n, unsigned int criu_kid, struct userns_info *info)
+{
+	UsernsEntry *e = n->e;
+	int ret;
+
+	memset(info, 0, sizeof(*info));
+
+	if (!n->parent) {
+		if (read_top_userns_info(n, info))
+			return -1;
+		ret = parse_id_map(n->pid, "uid_map", &e->uid_map);
+		if (ret < 0)
+			return -1;
+		e->n_uid_map = ret;
+		ret = parse_id_map(n->pid, "gid_map", &e->gid_map);
+		if (ret < 0)
+			return -1;
+		e->n_gid_map = ret;
+	} else {
+		if (read_nested_userns_info(n, criu_kid, info))
+			return -1;
+		ret = parse_id_map_buf(info->uid_map, &e->uid_map);
+		if (ret < 0)
+			return -1;
+		e->n_uid_map = ret;
+		ret = parse_id_map_buf(info->gid_map, &e->gid_map);
+		if (ret < 0)
+			return -1;
+		e->n_gid_map = ret;
+		e->has_parent_id = true;
+		e->parent_id = n->parent->id;
+	}
+
+	e->has_owner_uid = true;
+	e->owner_uid = info->owner_uid;
+
+	if (!strncmp(info->setgroups, "allow", 5))
+		e->setgroups_allowed = true;
+	else if (!strncmp(info->setgroups, "deny", 4))
+		e->setgroups_allowed = false;
+	else {
+		pr_err("Unknown setgroups of user namespace %u: %s\n", n->id, info->setgroups);
+		return -1;
+	}
+	e->has_setgroups_allowed = true;
+
+	return 0;
+}
+
+static char *id_map_str(char *str, const char *name, UidGidExtent **map, size_t n)
+{
+	size_t i;
+
+	str = xstrcat(str, " %s", name);
+	for (i = 0; str && i < n; i++)
+		str = xstrcat(str, "%s %u %u %u", i ? ";" : "", map[i]->first, map[i]->lower_first, map[i]->count);
+	if (str && !n)
+		str = xstrcat(str, " -");
+
+	return str;
+}
+
+static int show_userns_node(struct userns_node *n)
+{
+	UsernsEntry *e = n->e;
+	char *str = NULL;
+	size_t i;
+
+	if (n->parent)
+		str = xstrcat(str, "parent %u", n->parent->id);
+	else
+		str = xstrcat(str, "parent -");
+	if (str)
+		str = xstrcat(str, ", owner %u, setgroups %s,", e->owner_uid, e->setgroups_allowed ? "allow" : "deny");
+	if (str)
+		str = id_map_str(str, "uid_map", e->uid_map, e->n_uid_map);
+	if (str)
+		str = xstrcat(str, ",");
+	if (str)
+		str = id_map_str(str, "gid_map", e->gid_map, e->n_gid_map);
+	if (str)
+		str = xstrcat(str, ", owns");
+	for (i = 0; str && i < e->n_owned_pidns_ids; i++)
+		str = xstrcat(str, " pid %u", e->owned_pidns_ids[i]);
+	for (i = 0; str && i < e->n_owned_ns; i++)
+		str = xstrcat(str, " %s %u", e->owned_ns[i]->type, e->owned_ns[i]->id);
+	if (!str)
+		return -1;
+
+	pr_info("User namespace %u: %s\n", n->id, str);
+	xfree(str);
+
+	return 0;
+}
+
+/*
+ * With --nested-pidns, collect the tree of user namespaces and write a
+ * userns image for every one. The image of the user namespace of the
+ * root task, when it is not the one of criu, is written later by
+ * dump_user_ns() as before, with the fields of the tree added. Restore
+ * can't create nested user namespaces yet, so dump refuses them after
+ * the images are written. Run after collect_pstree_ids().
+ */
+int collect_user_ns_tree(void)
+{
+	struct userns_node *top, *n;
+	unsigned int criu_kid;
+	struct userns_info *info;
+	struct ns_id *ns;
+	int fd, nested = 0, ret = -1;
+	struct stat st;
+
+	fd = open_proc(PROC_SELF, "ns/user");
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st)) {
+		pr_perror("Can't stat the user namespace of criu");
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	criu_kid = st.st_ino;
+
+	ns = lookup_ns_by_id(root_item->ids->user_ns_id, &user_ns_desc);
+	if (!ns) {
+		pr_err("Can't find the user namespace of the root task\n");
+		return -1;
+	}
+	fd = open_tree_ns(ns);
+	if (fd < 0) {
+		pr_err("Can't open the user namespace of the root task\n");
+		return -1;
+	}
+	top = alloc_userns_node(fd, ns->kid);
+	if (!top) {
+		close(fd);
+		return -1;
+	}
+	top->id = ns->id;
+	top->pid = root_item->pid->real;
+	userns_tree = top;
+
+	info = mmap(NULL, sizeof(*info), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (info == MAP_FAILED) {
+		pr_perror("Can't map a buffer");
+		return -1;
+	}
+
+	/* The user namespaces of the tasks */
+	for (ns = ns_ids; ns != NULL; ns = ns->next) {
+		if (ns->nd != &user_ns_desc || ns->kid == top->kid)
+			continue;
+
+		fd = open_tree_ns(ns);
+		if (fd < 0) {
+			pr_err("Can't open user namespace %u\n", ns->id);
+			goto out;
+		}
+		if (add_userns_node(fd, &n))
+			goto out;
+		if (!n) {
+			pr_info("User namespace %u is above the one of the root task\n", ns->id);
+			continue;
+		}
+		n->id = ns->id;
+		n->pid = ns->ns_pid;
+	}
+
+	/* The owners of the other namespaces */
+	for (ns = ns_ids; ns != NULL; ns = ns->next) {
+		int ofd;
+
+		if (ns->nd == &user_ns_desc || !ns->kid)
+			continue;
+
+		fd = open_tree_ns(ns);
+		if (fd == -2) {
+			pr_warn("Can't open %s namespace %u to find its owner\n", ns->nd->str, ns->id);
+			continue;
+		}
+		if (fd < 0)
+			goto out;
+		ofd = ioctl(fd, NS_GET_USERNS);
+		close(fd);
+		if (ofd < 0) {
+			pr_perror("Can't get the owner of %s namespace %u", ns->nd->str, ns->id);
+			goto out;
+		}
+		if (add_userns_node(ofd, &n))
+			goto out;
+		if (!n) {
+			pr_info("The %s namespace %u is owned by a user namespace above the tree\n", ns->nd->str,
+				ns->id);
+			continue;
+		}
+		if (add_owned_ns(n, ns))
+			goto out;
+	}
+
+	/* The ones between, with no task */
+	for (n = userns_tree; n != NULL; n = n->next) {
+		if (n->id)
+			continue;
+		n->id = ns_next_id++;
+	}
+
+	for (n = userns_tree; n != NULL; n = n->next) {
+		if (n != top)
+			nested++;
+		if (get_userns_info(n, criu_kid, info))
+			goto out;
+		if (show_userns_node(n))
+			goto out;
+	}
+
+	for (n = userns_tree; n != NULL; n = n->next) {
+		struct cr_img *img;
+
+		if (n == top && (root_ns_mask & CLONE_NEWUSER)) {
+			UsernsEntry *e = &userns_entry;
+
+			/* dump_user_ns() writes it */
+			e->has_owner_uid = true;
+			e->owner_uid = n->e->owner_uid;
+			e->has_setgroups_allowed = true;
+			e->setgroups_allowed = n->e->setgroups_allowed;
+			e->n_owned_pidns_ids = n->e->n_owned_pidns_ids;
+			e->owned_pidns_ids = n->e->owned_pidns_ids;
+			e->n_owned_ns = n->e->n_owned_ns;
+			e->owned_ns = n->e->owned_ns;
+			continue;
+		}
+
+		img = open_image(CR_FD_USERNS, O_DUMP, n->id);
+		if (!img)
+			goto out;
+		ret = pb_write_one(img, n->e, PB_USERNS);
+		close_image(img);
+		if (ret < 0)
+			goto out;
+	}
+
+	ret = 0;
+	if (nested) {
+		pr_err("Can't dump %d nested user namespaces, restore can't create them yet\n", nested);
+		ret = -1;
+	}
+out:
+	munmap(info, sizeof(*info));
+	for (n = userns_tree; n != NULL; n = n->next)
+		close_safe(&n->fd);
+	return ret;
 }
