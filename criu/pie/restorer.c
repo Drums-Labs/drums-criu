@@ -41,6 +41,7 @@
 #include "sched.h"
 
 #include "common/lock.h"
+#include "bitsperlong.h"
 #include "common/page.h"
 #include "restorer.h"
 #include "aio.h"
@@ -958,6 +959,46 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 		sys_close(vma_entry->fd);
 
 	return addr;
+}
+
+/*
+ * POSIX locks deferred by prepare_file_locks(). They are set after every VMA
+ * descriptor of the task has been closed, because closing any descriptor of
+ * a file releases the POSIX locks of the process on it. The dumped tree held
+ * all these locks at once, so a conflict here means someone outside the tree
+ * took the range meanwhile: fail instead of waiting for it.
+ */
+static int restore_posix_locks(struct task_restore_args *args)
+{
+	unsigned int i;
+
+	for (i = 0; i < args->posix_locks_n; i++) {
+		struct restore_posix_lock *pl = args->posix_locks + i;
+		struct flock flk;
+		long ret;
+
+		flk.l_type = pl->type;
+		flk.l_whence = SEEK_SET;
+		flk.l_start = pl->start;
+		flk.l_len = pl->len;
+		flk.l_pid = 0;
+
+		pr_info("(posix)type: %d, pid: %d, fd: %d, start: %lx, len: %lx\n", pl->type, pl->pid, pl->fd,
+			(unsigned long)pl->start, (unsigned long)pl->len);
+
+#if BITS_PER_LONG == 32
+		/* struct flock has 64-bit offsets with _FILE_OFFSET_BITS=64 */
+		ret = sys_fcntl64(pl->fd, F_SETLK64, (long)&flk);
+#else
+		ret = sys_fcntl(pl->fd, F_SETLK, (long)&flk);
+#endif
+		if (ret < 0) {
+			pr_err("Can't set posix lock on fd %d: %ld\n", pl->fd, ret);
+			return -1;
+		}
+	}
+
+	return 0;
 }
 
 /*
@@ -2463,6 +2504,10 @@ __visible long __export_restore_task(struct task_restore_args *args)
 		if (rc < 0)
 			goto core_restore_end;
 	}
+
+	/* All VMA descriptors are closed, POSIX locks can be set now */
+	if (restore_posix_locks(args))
+		goto core_restore_end;
 
 	/*
 	 * Proxify vDSO.
