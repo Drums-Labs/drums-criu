@@ -83,6 +83,14 @@ message task_kobj_ids_entry {
 	optional uint32			user_ns_id	= 10;
 	optional uint32			cgroup_ns_id	= 11;
 	optional uint32			time_ns_id	= 12;
+
+	/*
+	 * The pid namespace in which the task creates its children, as
+	 * /proc/<pid>/ns/pid_for_children shows it, if it is not the one of
+	 * the task (after unshare(CLONE_NEWPID) or setns()). Only images
+	 * dumped with --nested-pidns have it.
+	 */
+	optional uint32			pid_for_children_ns_id	= 13;
 }
 
 message thread_sas_entry {

@@ -11,6 +11,9 @@ message pidns_entry {
 	 * of its init in the pid namespace of the root task, and how many
 	 * levels it is below the pid namespace of the root task (1 for a
 	 * child of it).
+	 *
+	 * A pid namespace that a task made with unshare(CLONE_NEWPID) and
+	 * that has no init yet has parent_id and level, but no init_pid.
 	 */
 	optional uint32			parent_id	= 2;
 	optional uint32			init_pid	= 3;
