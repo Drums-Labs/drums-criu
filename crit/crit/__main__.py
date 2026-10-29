@@ -399,11 +399,57 @@ def explore_rss(opts):
             print('%-24s%s' % (pstr, vstr))
 
 
+def show_userns(uns, kids, uid, depth):
+    e = uns[uid]
+    pad = ' ' * (4 * depth)
+    line = 'userns %d' % uid
+    if 'parent_id' in e:
+        line += ' parent %d' % e['parent_id']
+    if 'owner_uid' in e:
+        line += ' owner %d' % e['owner_uid']
+    if 'setgroups_allowed' in e:
+        line += ' setgroups %s' % ('allow' if e['setgroups_allowed'] else 'deny')
+    print(pad + line)
+    for m in ('uid_map', 'gid_map'):
+        exts = ['%d %d %d' % (x['first'], x['lower_first'], x['count'])
+                for x in e.get(m, [])]
+        print(pad + '    %s: %s' % (m, ', '.join(exts) or '-'))
+    owns = ['pid %d' % i for i in e.get('owned_pidns_ids', [])]
+    owns += ['%s %d' % (o['type'], o['id']) for o in e.get('owned_ns', [])]
+    if owns:
+        print(pad + '    owns: %s' % ', '.join(owns))
+    for kid in kids.get(uid, []):
+        show_userns(uns, kids, kid, depth + 1)
+
+
+def explore_userns(opts):
+    uns = {}
+    for name in os.listdir(opts['dir']):
+        if not name.startswith('userns-') or not name.endswith('.img'):
+            continue
+        with dinf(opts, name) as f:
+            uns[int(name[7:-4])] = pycriu.images.load(f)['entries'][0]
+
+    # Build tree
+    kids = {}
+    roots = []
+    for uid in sorted(uns):
+        parent = uns[uid].get('parent_id')
+        if parent in uns:
+            kids.setdefault(parent, []).append(uid)
+        else:
+            roots.append(uid)
+
+    for uid in roots:
+        show_userns(uns, kids, uid, 0)
+
+
 explorers = {
     'ps': explore_ps,
     'fds': explore_fds,
     'mems': explore_mems,
-    'rss': explore_rss
+    'rss': explore_rss,
+    'userns': explore_userns
 }
 
 
@@ -1653,7 +1699,7 @@ def main():
     # Explore
     x_parser = subparsers.add_parser('x', help='explore image dir')
     x_parser.add_argument('dir')
-    x_parser.add_argument('what', choices=['ps', 'fds', 'mems', 'rss'])
+    x_parser.add_argument('what', choices=['ps', 'fds', 'mems', 'rss', 'userns'])
     x_parser.set_defaults(func=explore)
 
     # Show
