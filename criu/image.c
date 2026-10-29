@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <stdarg.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -951,7 +952,31 @@ int open_parent(int dfd, int *pfd)
 	return 0;
 }
 
-static unsigned long page_ids = 1;
+static unsigned long page_ids_local = 1;
+static unsigned long *page_ids_ptr = &page_ids_local;
+#define page_ids (*page_ids_ptr)
+
+/*
+ * Make the ids of page images shared with the children forked from now on,
+ * which dump the ipc namespaces and their shm pages in parallel.
+ */
+int share_page_ids(void)
+{
+	unsigned long *p;
+
+	if (page_ids_ptr != &page_ids_local)
+		return 0;
+
+	p = mmap(NULL, sizeof(*p), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED) {
+		pr_perror("Can't map the page image ids");
+		return -1;
+	}
+	*p = page_ids_local;
+	page_ids_ptr = p;
+
+	return 0;
+}
 
 void up_page_ids_base(void)
 {
@@ -979,7 +1004,7 @@ struct cr_img *open_pages_image_at(int dfd, unsigned long flags, struct cr_img *
 		pagemap_head__free_unpacked(h, NULL);
 	} else {
 		PagemapHead h = PAGEMAP_HEAD__INIT;
-		*id = h.pages_id = page_ids++;
+		*id = h.pages_id = __atomic_fetch_add(page_ids_ptr, 1, __ATOMIC_SEQ_CST);
 		if (pb_write_one(pmi, &h, PB_PAGEMAP_HEAD) < 0)
 			return NULL;
 	}

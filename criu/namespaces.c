@@ -1174,6 +1174,10 @@ int dump_namespaces(struct pstree_item *item, unsigned int ns_flags)
 		}
 	}
 
+	/* Several ipc namespaces dump shm pages in parallel */
+	if (share_page_ids())
+		return -1;
+
 	for (ns = ns_ids; ns; ns = ns->next) {
 		/* Skip current namespaces, which are in the list too  */
 		if (ns->type == NS_CRIU)

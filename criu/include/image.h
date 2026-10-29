@@ -211,6 +211,7 @@ extern int open_image_lazy(struct cr_img *img);
 extern struct cr_img *open_pages_image(unsigned long flags, struct cr_img *pmi, u32 *pages_id);
 extern struct cr_img *open_pages_image_at(int dfd, unsigned long flags, struct cr_img *pmi, u32 *pages_id);
 extern void up_page_ids_base(void);
+extern int share_page_ids(void);
 
 extern struct cr_img *img_from_fd(int fd); /* for cr-show mostly */
 
