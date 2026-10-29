@@ -566,7 +566,8 @@ int close_fds(int minfd)
 	return 0;
 }
 
-int cr_system_userns(int in, int out, int err, char *cmd, char *const argv[], unsigned flags, int userns_pid)
+static int __cr_system_userns(int in, int out, int err, char *cmd, char *const argv[], unsigned flags, int userns_pid,
+			      int userns_fd)
 {
 	sigset_t blockmask, oldmask;
 	int ret = -1, status;
@@ -590,9 +591,13 @@ int cr_system_userns(int in, int out, int err, char *cmd, char *const argv[], un
 			goto out_chld;
 		}
 
-		if (userns_pid > 0) {
-			if (switch_ns(userns_pid, &user_ns_desc, NULL))
-				goto out_chld;
+		if (userns_fd >= 0 && setns(userns_fd, CLONE_NEWUSER)) {
+			pr_perror("Unable to enter a user namespace");
+			goto out_chld;
+		}
+		if (userns_pid > 0 && switch_ns(userns_pid, &user_ns_desc, NULL))
+			goto out_chld;
+		if (userns_pid > 0 || userns_fd >= 0) {
 			if (setuid(0) || setgid(0)) {
 				pr_perror("Unable to set uid or gid");
 				goto out_chld;
@@ -673,6 +678,17 @@ out:
 	}
 
 	return ret;
+}
+
+int cr_system_userns(int in, int out, int err, char *cmd, char *const argv[], unsigned flags, int userns_pid)
+{
+	return __cr_system_userns(in, out, err, cmd, argv, flags, userns_pid, -1);
+}
+
+/* Run @cmd as root of the user namespace of @userns_fd */
+int cr_system_userns_fd(int in, int out, int err, char *cmd, char *const argv[], unsigned flags, int userns_fd)
+{
+	return __cr_system_userns(in, out, err, cmd, argv, flags, -1, userns_fd);
 }
 
 struct child_args {
