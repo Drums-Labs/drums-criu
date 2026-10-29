@@ -473,8 +473,14 @@ static int dump_filemap(struct vma_area *vma_area, int fd)
 	return ret;
 }
 
-static int check_sysvipc_map_dump(pid_t pid, VmaEntry *vma)
+static int check_sysvipc_map_dump(const struct pstree_item *item, pid_t pid, VmaEntry *vma)
 {
+	/* The shmid is per ipc namespace, see sysv_shm_key() */
+	if (item->ids->ipc_ns_id != root_item->ids->ipc_ns_id) {
+		pr_err("Task %d of a nested ipc namespace has a SysVIPC shmem map @%" PRIx64 "\n", pid, vma->start);
+		return -1;
+	}
+
 	if (root_ns_mask & CLONE_NEWIPC)
 		return 0;
 
@@ -510,8 +516,9 @@ err:
 	return ret;
 }
 
-static int dump_task_mm(pid_t pid, const struct proc_pid_stat *stat, const struct parasite_dump_misc *misc,
-			const struct vm_area_list *vma_area_list, const struct cr_imgset *imgset)
+static int dump_task_mm(const struct pstree_item *item, pid_t pid, const struct proc_pid_stat *stat,
+			const struct parasite_dump_misc *misc, const struct vm_area_list *vma_area_list,
+			const struct cr_imgset *imgset)
 {
 	MmEntry mme = MM_ENTRY__INIT;
 	struct vma_area *vma_area;
@@ -534,7 +541,7 @@ static int dump_task_mm(pid_t pid, const struct proc_pid_stat *stat, const struc
 		if (!vma_entry_is(vma, VMA_AREA_REGULAR))
 			ret = 0;
 		else if (vma_entry_is(vma, VMA_AREA_SYSVIPC))
-			ret = check_sysvipc_map_dump(pid, vma);
+			ret = check_sysvipc_map_dump(item, pid, vma);
 		else if (vma_entry_is(vma, VMA_AREA_SOCKET))
 			ret = dump_socket_map(vma_area);
 		else
@@ -1767,7 +1774,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 		goto err;
 	}
 
-	ret = dump_task_mm(pid, &pps_buf, &misc, &vmas, cr_imgset);
+	ret = dump_task_mm(item, pid, &pps_buf, &misc, &vmas, cr_imgset);
 	if (ret) {
 		pr_err("Dump mappings (pid: %d) failed with %d\n", pid, ret);
 		goto err;

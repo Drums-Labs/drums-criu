@@ -16,6 +16,8 @@
 #include "ipc_ns.h"
 #include "shmem.h"
 #include "types.h"
+#include "pstree.h"
+#include "image.h"
 
 #include "protobuf.h"
 #include "images/ipc-var.pb-c.h"
@@ -340,7 +342,25 @@ static int ipc_sysctl_req(IpcVarEntry *e, int op)
 	return sysctl_op(req, nr, op, CLONE_NEWIPC);
 }
 
-static int dump_ipc_shm_pages(const IpcShmEntry *shm)
+/*
+ * The pages of a SysV shm segment are kept in images by its shmid, which
+ * is per ipc namespace. With nested ipc namespaces (--nested-pidns), the
+ * segments of the ones other than the ipc namespace of the root task have
+ * the id of their namespace in the upper bits, so that segments with the
+ * same shmid in two namespaces don't mix. Tasks of those namespaces can't
+ * have segments attached, see check_sysvipc_map_dump().
+ */
+static unsigned long sysv_shm_key(unsigned int ns_id, int shmid)
+{
+	/* Old images name ipc images by pid, not by namespace id */
+	if ((opts.mode == CR_RESTORE && !ns_per_id) || !root_item->ids || !root_item->ids->has_ipc_ns_id ||
+	    ns_id == root_item->ids->ipc_ns_id)
+		return shmid;
+
+	return ((unsigned long)ns_id << 32) | (unsigned int)shmid;
+}
+
+static int dump_ipc_shm_pages(const IpcShmEntry *shm, unsigned int ns_id)
 {
 	int ret;
 	void *data;
@@ -351,7 +371,7 @@ static int dump_ipc_shm_pages(const IpcShmEntry *shm)
 		return -errno;
 	}
 
-	ret = dump_one_sysv_shmem(data, shm->size, shm->desc->id);
+	ret = dump_one_sysv_shmem(data, shm->size, sysv_shm_key(ns_id, shm->desc->id));
 
 	if (shmdt(data)) {
 		pr_perror("Failed to detach IPC shared memory");
@@ -396,7 +416,7 @@ detach:
 	return exit_code;
 }
 
-static int dump_ipc_shm_seg(struct cr_img *img, int id, const struct shmid_ds *ds)
+static int dump_ipc_shm_seg(struct cr_img *img, int id, const struct shmid_ds *ds, unsigned int ns_id)
 {
 	IpcShmEntry shm = IPC_SHM_ENTRY__INIT;
 	IpcDescEntry desc = IPC_DESC_ENTRY__INIT;
@@ -418,10 +438,10 @@ static int dump_ipc_shm_seg(struct cr_img *img, int id, const struct shmid_ds *d
 		pr_err("Failed to write IPC shared memory segment\n");
 		return ret;
 	}
-	return dump_ipc_shm_pages(&shm);
+	return dump_ipc_shm_pages(&shm, ns_id);
 }
 
-static int dump_ipc_shm(struct cr_img *img)
+static int dump_ipc_shm(struct cr_img *img, unsigned int ns_id)
 {
 	int i, maxid, slot;
 	struct shm_info info;
@@ -445,7 +465,7 @@ static int dump_ipc_shm(struct cr_img *img)
 			break;
 		}
 
-		ret = dump_ipc_shm_seg(img, id, &ds);
+		ret = dump_ipc_shm_seg(img, id, &ds, ns_id);
 		if (ret < 0)
 			return ret;
 		slot++;
@@ -500,14 +520,14 @@ err:
 	return ret;
 }
 
-static int dump_ipc_data(const struct cr_imgset *imgset)
+static int dump_ipc_data(const struct cr_imgset *imgset, unsigned int ns_id)
 {
 	int ret;
 
 	ret = dump_ipc_var(img_from_set(imgset, CR_FD_IPC_VAR));
 	if (ret < 0)
 		return ret;
-	ret = dump_ipc_shm(img_from_set(imgset, CR_FD_IPCNS_SHM));
+	ret = dump_ipc_shm(img_from_set(imgset, CR_FD_IPCNS_SHM), ns_id);
 	if (ret < 0)
 		return ret;
 	ret = dump_ipc_msg(img_from_set(imgset, CR_FD_IPCNS_MSG));
@@ -528,7 +548,7 @@ int dump_ipc_ns(int ns_id)
 	if (imgset == NULL)
 		return -1;
 
-	ret = dump_ipc_data(imgset);
+	ret = dump_ipc_data(imgset, ns_id);
 	if (ret < 0) {
 		pr_err("Failed to write IPC namespace data\n");
 		goto err;
@@ -819,7 +839,7 @@ static int restore_content(void *data, struct cr_img *img, const IpcShmEntry *sh
 	return 0;
 }
 
-static int prepare_ipc_shm_pages(struct cr_img *img, const IpcShmEntry *shm)
+static int prepare_ipc_shm_pages(struct cr_img *img, const IpcShmEntry *shm, unsigned long key)
 {
 	int ret;
 	void *data;
@@ -831,7 +851,7 @@ static int prepare_ipc_shm_pages(struct cr_img *img, const IpcShmEntry *shm)
 	}
 
 	if (shm->has_in_pagemaps && shm->in_pagemaps)
-		ret = restore_sysv_shmem_content(data, shm->size, shm->desc->id);
+		ret = restore_sysv_shmem_content(data, shm->size, key);
 	else
 		ret = restore_content(data, img, shm);
 
@@ -842,15 +862,16 @@ static int prepare_ipc_shm_pages(struct cr_img *img, const IpcShmEntry *shm)
 	return ret;
 }
 
-static int prepare_ipc_shm_seg(struct cr_img *img, const IpcShmEntry *shm)
+static int prepare_ipc_shm_seg(struct cr_img *img, const IpcShmEntry *shm, unsigned int ns_id)
 {
+	unsigned long key = sysv_shm_key(ns_id, shm->desc->id);
 	int ret, id, hugetlb_flag = 0;
 	struct sysctl_req req[] = {
 		{ "kernel/shm_next_id", &shm->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP },
 	};
 	struct shmid_ds shmid;
 
-	if (collect_sysv_shmem(shm->desc->id, shm->size))
+	if (collect_sysv_shmem(key, shm->size))
 		return -1;
 
 	ret = sysctl_op(req, ARRAY_SIZE(req), CTL_WRITE, CLONE_NEWIPC);
@@ -888,7 +909,7 @@ static int prepare_ipc_shm_seg(struct cr_img *img, const IpcShmEntry *shm)
 		return -EFAULT;
 	}
 
-	ret = prepare_ipc_shm_pages(img, shm);
+	ret = prepare_ipc_shm_pages(img, shm, key);
 	if (ret < 0) {
 		pr_err("Failed to update shm pages\n");
 		return ret;
@@ -920,7 +941,7 @@ static int prepare_ipc_shm(int pid)
 
 		pr_info_ipc_shm(shm);
 
-		ret = prepare_ipc_shm_seg(img, shm);
+		ret = prepare_ipc_shm_seg(img, shm, pid);
 		ipc_shm_entry__free_unpacked(shm, NULL);
 
 		if (ret < 0) {
