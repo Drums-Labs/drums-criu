@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -19,6 +20,9 @@
 #include <unistd.h>
 #include <linux/nsfs.h>
 #include <linux/securebits.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 
 #include "zdtmtst.h"
 
@@ -72,6 +76,18 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *       own pgid
  * After restore, U1 reaps Z1 and Z2 and tells the exit statuses.
  *
+ * VARIANT 5 (userns_seccomp01): seccomp filters in nested user and pid
+ * namespaces. Each filter makes one syscall fail with its own errno.
+ *   V   init of P1, in UV (owner 1000, "0 1000 1", setgroups deny)
+ *   A   child of V with no_new_privs and filter F1 (getpriority), with a
+ *       thread that adds F3 (getsid) for itself only
+ *   B   init of Q1, in UB nested in UV ("0 0 1"), with F2 (getpgid) set
+ *       with CAP_SYS_ADMIN in UB, without no_new_privs
+ *   C   child of B with F2 and F4 (sched_getscheduler), with a thread
+ * T also reads NoNewPrivs, Seccomp and Seccomp_filters of every thread and
+ * the filters themselves (PTRACE_SECCOMP_GET_FILTER), and after restore
+ * every thread runs the four syscalls and tells which errno they gave.
+ *
  * T reads, for every task and thread: NSpid, NSpgid, NSsid, State, Uid, Gid
  * and Groups; for every task: uid_map, gid_map, setgroups, which user, pid
  * and net namespaces it shares with the others, the parent of its user
@@ -92,6 +108,9 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
 #elif VARIANT == 4
 #define NR_TASKS 15
 #define NR_READY 10
+#elif VARIANT == 5
+#define NR_TASKS 5
+#define NR_READY 6
 #endif
 
 /* The tasks that answer requests of T after restore, see serve() */
@@ -277,7 +296,7 @@ static pid_t clone_userns(uid_t owner, const char *uid_map, const char *gid_map,
 }
 
 /* A child in its own session with a thread, and a child of it in its own process group if @gc */
-static void fork_session(int thread, int gc)
+static void __attribute__((unused)) fork_session(int thread, int gc)
 {
 	pid_t c = fork();
 
@@ -598,6 +617,145 @@ static int check_after(void)
 	}
 	return 0;
 }
+#elif VARIANT == 5
+static void add_filter(int nr, int err)
+{
+	struct sock_filter f[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | err),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+	struct sock_fprog prog = { .len = sizeof(f) / sizeof(f[0]), .filter = f };
+
+	if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog))
+		die("seccomp");
+}
+
+/* The errno of each probed syscall, 0 if it worked */
+static void probe(char *buf, size_t size)
+{
+	long r[4];
+	int e[4], i;
+
+	errno = 0;
+	r[0] = syscall(SYS_getpriority, 0, 0);
+	e[0] = r[0] < 0 ? errno : 0;
+	r[1] = syscall(SYS_getpgid, 0);
+	e[1] = r[1] < 0 ? errno : 0;
+	r[2] = syscall(SYS_getsid, 0);
+	e[2] = r[2] < 0 ? errno : 0;
+	r[3] = syscall(SYS_sched_getscheduler, 0);
+	e[3] = r[3] < 0 ? errno : 0;
+	for (i = 0; i < 4; i++)
+		snprintf(buf + strlen(buf), size - strlen(buf), "%s%d", i ? " " : "", e[i]);
+}
+
+static void *serve_thread(void *arg)
+{
+	long k = (long)arg;
+
+	/* The thread of A has a filter of its own */
+	if (k == 1)
+		add_filter(SYS_getsid, 13);
+	serve(k, probe);
+	return NULL;
+}
+
+static void start_server_thread(long k)
+{
+	pthread_t t;
+
+	if (pthread_create(&t, NULL, serve_thread, (void *)k))
+		die("pthread_create");
+}
+
+static void run_b(void)
+{
+	pid_t c;
+
+	if (getpid() != 1)
+		die("B is not an init");
+	add_filter(SYS_getpgid, 12);
+	c = fork();
+	if (c < 0)
+		die("fork");
+	if (c == 0) {
+		add_filter(SYS_sched_getscheduler, 14);
+		start_server_thread(4);
+		serve(3, probe);
+	}
+	serve(2, probe);
+}
+
+static void run_v(void)
+{
+	pid_t a;
+
+	if (getpid() != 1)
+		die("V is not an init");
+	a = fork();
+	if (a < 0)
+		die("fork");
+	if (a == 0) {
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+			die("PR_SET_NO_NEW_PRIVS");
+		add_filter(SYS_getpriority, 11);
+		start_server_thread(1);
+		serve(0, probe);
+	}
+	clone_userns(0, "0 0 1", "0 0 1", 0, CLONE_NEWPID, run_b);
+	ready_and_sleep();
+}
+
+static pid_t make_tree(void)
+{
+	return clone_userns(1000, "0 1000 1", "0 1000 1", 1, CLONE_NEWPID, run_v);
+}
+
+static const char *probe_want[] = {
+	"11 0 0 0",	/* A */
+	"11 0 13 0",	/* the thread of A */
+	"0 12 0 0",	/* B */
+	"0 12 0 14",	/* C */
+	"0 12 0 14",	/* the thread of C */
+};
+
+static int check_probes(const char *when)
+{
+	char buf[1024];
+	int k;
+
+	for (k = 0; k < 5; k++) {
+		if (ask(k, buf, sizeof(buf))) {
+			fail("Thread %d does not answer %s", k, when);
+			return -1;
+		}
+		test_msg("probe %d %s: %s\n", k, when, buf);
+		if (strcmp(buf, probe_want[k])) {
+			fail("Thread %d gives errnos %s %s, expected %s", k, buf, when, probe_want[k]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int check_before(void)
+{
+	return check_probes("before C/R");
+}
+
+static int check_after(void)
+{
+	return check_probes("after C/R");
+}
+#endif
+
+#if VARIANT != 5
+static int check_before(void)
+{
+	return 0;
+}
 #endif
 
 #if VARIANT < 4
@@ -885,6 +1043,54 @@ static int read_ids(const char *path, int dir, pid_t *ids, int max)
 	return n;
 }
 
+#if VARIANT == 5
+#ifndef PTRACE_SECCOMP_GET_FILTER
+#define PTRACE_SECCOMP_GET_FILTER 0x420c
+#endif
+
+/* The length and a hash of every seccomp filter of thread @tid */
+static int filters_info(pid_t tid, char *out, size_t size)
+{
+	struct sock_filter insns[BPF_MAXINSNS];
+	int len = 0, status;
+	long i, n;
+
+	if (ptrace(PTRACE_SEIZE, tid, 0, 0)) {
+		pr_perror("PTRACE_SEIZE %d", tid);
+		return -1;
+	}
+	if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) || waitpid(tid, &status, __WALL) != tid) {
+		pr_perror("Can't stop %d", tid);
+		return -1;
+	}
+
+	len += snprintf(out + len, size - len, " filters=[");
+	for (i = 0;; i++) {
+		unsigned int h = 2166136261u;
+		unsigned char *p = (unsigned char *)insns;
+		long j;
+
+		n = ptrace(PTRACE_SECCOMP_GET_FILTER, tid, i, insns);
+		if (n < 0) {
+			if (errno == ENOENT || errno == EINVAL)
+				break;
+			pr_perror("PTRACE_SECCOMP_GET_FILTER %d %ld", tid, i);
+			return -1;
+		}
+		for (j = 0; j < n * (long)sizeof(insns[0]); j++)
+			h = (h ^ p[j]) * 16777619u;
+		len += snprintf(out + len, size - len, "%s%ld:%08x", i ? " " : "", n, h);
+	}
+	len += snprintf(out + len, size - len, "]");
+
+	if (ptrace(PTRACE_DETACH, tid, 0, 0)) {
+		pr_perror("PTRACE_DETACH %d", tid);
+		return -1;
+	}
+	return len;
+}
+#endif
+
 static int snap_thread(struct snap *s, pid_t pid, pid_t tid, int with_state)
 {
 	char path[64], line[512], out[1024];
@@ -908,12 +1114,23 @@ static int snap_thread(struct snap *s, pid_t pid, pid_t tid, int with_state)
 		if (!strncmp(line, "NSpid:", 6) || !strncmp(line, "NSpgid:", 7) || !strncmp(line, "NSsid:", 6) ||
 		    !strncmp(line, "Uid:", 4) || !strncmp(line, "Gid:", 4) ||
 		    (with_state && (!strncmp(line, "State:", 6) || !strncmp(line, "Groups:", 7))) ||
-		    (with_state && VARIANT >= 4 && !strncmp(line, "Cap", 3))) {
+		    (with_state && VARIANT >= 4 && !strncmp(line, "Cap", 3)) ||
+		    (with_state && VARIANT >= 5 &&
+		     (!strncmp(line, "NoNewPrivs:", 11) || !strncmp(line, "Seccomp", 7)))) {
 			line[strcspn(line, "\n")] = 0;
 			len += snprintf(out + len, sizeof(out) - len, " [%s]", line);
 		}
 	}
 	fclose(f);
+#if VARIANT == 5
+	if (with_state) {
+		int l = filters_info(tid, out + len, sizeof(out) - len);
+
+		if (l < 0)
+			return -1;
+		len += l;
+	}
+#endif
 	snprintf(out + len, sizeof(out) - len, "\n");
 	s->nr_threads++;
 	return snap_add(s, out);
@@ -1016,6 +1233,11 @@ int main(int argc, char **argv)
 	print_snap("before", &before);
 	if (before.nr_tasks != NR_TASKS) {
 		fail("%d tasks, expected %d", before.nr_tasks, NR_TASKS);
+		kill(top, SIGKILL);
+		return 1;
+	}
+
+	if (check_before()) {
 		kill(top, SIGKILL);
 		return 1;
 	}
