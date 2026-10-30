@@ -1,1 +1,1 @@
-{'flavor': 'h ns', 'flags': 'suid', 'opts': '--nested-pidns'}
+{'flavor': 'h ns uns', 'flags': 'suid', 'opts': '--nested-pidns'}
