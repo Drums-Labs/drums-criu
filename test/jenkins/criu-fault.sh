@@ -60,3 +60,8 @@ fi
 
 # Check the case when /sys/fs/cgroup isn't the root cgroupv2 mount.
 ./test/zdtm.py run -t zdtm/static/cgroupns -t zdtm/static/cgroupv2_00 --fault 139 || fail
+
+# A traced thread that faults before the creds stage finishes must fail the restore at once, not hang (FI_RESTORE_CREDS_BUG)
+./test/zdtm.py run -t zdtm/static/pthread00 --fault 9 --report report -f h || fail
+./test/zdtm.py run -t zdtm/static/pthread00 --fault 9 --report report -f ns || fail
+./test/zdtm.py run -t zdtm/static/pidns_nested02 --fault 9 --report report -f h || fail
