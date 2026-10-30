@@ -3729,20 +3729,35 @@ static int network_unlock_internal(void)
 	return ret;
 }
 
+/*
+ * What the dump has locked so far. A dump can fail before network_lock()
+ * (in collect_pstree(), collect_pstree_ids() or with nested pid namespaces
+ * and no --nested-pidns), and its cleanup must then not remove a lock that
+ * was never taken: with iptables, "-D INPUT -j CRIU" fails with "Bad rule
+ * (does a matching rule exist in that chain?)" for IPv4 and IPv6, and these
+ * errors come last in the log, after the error that failed the dump.
+ */
+static bool dump_net_lock_scripts;
+static bool dump_net_lock_internal;
+
 int network_lock(void)
 {
 	pr_info("Lock network\n");
 
 	/* Each connection will be locked on dump */
 	if (!(root_ns_mask & CLONE_NEWNET)) {
-		if (opts.network_lock_method == NETWORK_LOCK_NFTABLES)
+		if (opts.network_lock_method == NETWORK_LOCK_NFTABLES) {
+			dump_net_lock_internal = true;
 			nftables_init_connection_lock();
+		}
 		return 0;
 	}
 
+	dump_net_lock_scripts = true;
 	if (run_scripts(ACT_NET_LOCK))
 		return -1;
 
+	dump_net_lock_internal = true;
 	return network_lock_internal(false);
 }
 
@@ -3758,6 +3773,35 @@ void network_unlock(void)
 		run_scripts(ACT_NET_UNLOCK);
 		network_unlock_internal();
 	} else if (opts.network_lock_method == NETWORK_LOCK_NFTABLES) {
+		nftables_network_unlock();
+	}
+}
+
+/*
+ * The unlock at the end of a dump that failed or leaves the tasks running:
+ * it undoes only what network_lock() did. The restore never calls
+ * network_lock() (its lock comes from the images) and uses network_unlock().
+ */
+void dump_network_unlock(void)
+{
+	if (!dump_net_lock_scripts && !dump_net_lock_internal) {
+		pr_info("Network was not locked, nothing to unlock\n");
+		cpt_unlock_tcp_connections();
+		return;
+	}
+
+	pr_info("Unlock network\n");
+
+	cpt_unlock_tcp_connections();
+	rst_unlock_tcp_connections();
+
+	if (root_ns_mask & CLONE_NEWNET) {
+		/* coverity[check_return] */
+		if (dump_net_lock_scripts)
+			run_scripts(ACT_NET_UNLOCK);
+		if (dump_net_lock_internal)
+			network_unlock_internal();
+	} else if (opts.network_lock_method == NETWORK_LOCK_NFTABLES && dump_net_lock_internal) {
 		nftables_network_unlock();
 	}
 }

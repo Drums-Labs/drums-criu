@@ -2210,7 +2210,7 @@ static int cr_dump_finish(int ret)
 	 */
 	if (ret || post_dump_ret || opts.final_state == TASK_ALIVE) {
 		unsuspend_lsm();
-		network_unlock();
+		dump_network_unlock();
 		delete_link_remaps();
 	}
 
@@ -2231,7 +2231,7 @@ static int cr_dump_finish(int ret)
 			 * must roll back their devices as well.
 			 */
 			unsuspend_lsm();
-			network_unlock();
+			dump_network_unlock();
 			delete_link_remaps();
 			ret = plugin_ret;
 			plugin_ret = run_plugins_all(DUMP_FINISH, ret);
