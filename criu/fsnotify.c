@@ -615,10 +615,13 @@ static void ovl_cache_write(struct ovl_index *ix)
 	struct ovl_ient **by;
 	uint64_t i, k = 0, off = 0;
 	char tmp[PATH_MAX];
+	static bool tried;
 	FILE *f;
 
-	if (!path || access(path, F_OK) == 0)
+	/* once per dump: every later miss would sort and write the whole index again */
+	if (!path || tried || access(path, F_OK) == 0)
 		return;
+	tried = true;
 	by = xmalloc(ix->n_entries * sizeof(*by));
 	if (!by)
 		return;
