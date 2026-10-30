@@ -183,6 +183,7 @@ TST_NOFILE	:=				\
 		session00			\
 		rlimits00			\
 		rlimits01			\
+		rlimits02			\
 		pty00				\
 		pty01				\
 		pty-console			\
@@ -697,6 +698,7 @@ userns_mntns01:		LDLIBS += -pthread
 userns_container01:	CFLAGS += -DVARIANT=9
 userns_container01:	LDLIBS += -pthread
 rlimits01:		LDLIBS += -pthread
+rlimits02:		LDLIBS += -pthread
 pthread00-pac:		CFLAGS += ${PAC_CFLAGS}
 pthread00-pac:		LDLIBS += -pthread
 pthread01:		LDLIBS += -pthread
