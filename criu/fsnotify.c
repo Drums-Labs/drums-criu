@@ -759,20 +759,26 @@ static int ovl_upper_add_mountpoint(struct ovl_index *uix, int root_fd, struct m
 	return ovl_idx_add(uix, st.st_ino, m->ns_mountpoint + 1, NULL);
 }
 
+/* one upper index per overlay mount: a dump can see several (slots of one lower, nested mount namespaces) */
+static struct ovl_index *ovl_upper_indexes;
+
 static struct ovl_index *ovl_upper_index_get(struct mount_info *m, unsigned int s_dev)
 {
-	static struct ovl_index *uix;
+	struct ovl_index *uix;
 	char upper[PATH_MAX], *p, *e;
 	int root_fd, ufd;
 
-	if (uix)
-		return (uix->mnt_id == m->mnt_id && uix->s_dev == s_dev && uix->state == 1) ? uix : NULL;
+	for (uix = ovl_upper_indexes; uix; uix = uix->next)
+		if (uix->mnt_id == m->mnt_id && uix->s_dev == s_dev)
+			return uix->state == 1 ? uix : NULL;
 	uix = xzalloc(sizeof(*uix));
 	if (!uix)
 		return NULL;
 	uix->mnt_id = m->mnt_id;
 	uix->s_dev = s_dev;
 	uix->state = -1;
+	uix->next = ovl_upper_indexes;
+	ovl_upper_indexes = uix;
 	p = m->options ? strstr(m->options, "upperdir=") : NULL;
 	if (!p)
 		return NULL;
