@@ -224,6 +224,20 @@ static int read_ids(const char *path, int dir, pid_t *ids, int max)
 	return n;
 }
 
+/*
+ * R, S, D and I are one scheduling state that the kernel changes at will (a thread sampled while it runs on a loaded host is R,
+ * the same thread a moment later S). Compare them as one; Z, T and t, which a restore must keep, stay as they are.
+ */
+static void norm_state(char *line)
+{
+	char *c = line + 6;
+
+	while (*c == ' ' || *c == '\t')
+		c++;
+	if (*c == 'R' || *c == 'S' || *c == 'D' || *c == 'I')
+		strcpy(c, "live (R/S/D/I)");
+}
+
 static int snap_thread(struct snap *s, pid_t pid, pid_t tid, int with_state)
 {
 	char path[64], line[512], out[1024];
@@ -242,6 +256,8 @@ static int snap_thread(struct snap *s, pid_t pid, pid_t tid, int with_state)
 		if (!strncmp(line, "NSpid:", 6) || !strncmp(line, "NSpgid:", 7) || !strncmp(line, "NSsid:", 6) ||
 		    (with_state && !strncmp(line, "State:", 6))) {
 			line[strcspn(line, "\n")] = 0;
+			if (!strncmp(line, "State:", 6))
+				norm_state(line);
 			len += snprintf(out + len, sizeof(out) - len, " [%s]", line);
 		}
 	}
