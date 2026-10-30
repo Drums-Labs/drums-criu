@@ -2665,6 +2665,16 @@ out_kill:
 			kill(init_pid, SIGKILL);
 
 		/*
+		 * The ns_last_pid helpers are children of the pid namespace
+		 * daemon, but they live in the restored pid namespaces. The
+		 * kill above kills them too, and an init does not finish
+		 * exiting while a zombie of its namespace is not collected.
+		 * The daemon collects its helpers only when it is stopped, so
+		 * stop it now: waiting for init first would wait forever.
+		 */
+		stop_pidns_cursord();
+
+		/*
 		 * Init finishes exiting only after the rest of its pid namespace
 		 * is collected, and only we can collect a zombie we trace. So
 		 * collect anything until init exits, while init is still ours to
