@@ -869,6 +869,10 @@ __visible long __export_restore_thread(struct thread_restore_args *args)
 		BUG();
 
 	ret = restore_creds(args->creds_args, args->ta->proc_fd, args->ta->lsm_type, args->ta->uid);
+	if (fault_injected(FI_RESTORE_CREDS_BUG)) {
+		pr_err("fault injection: restore_creds failure\n");
+		ret = -1;
+	}
 	ret = ret || restore_dumpable_flag(&args->ta->mm);
 	ret = ret || restore_pdeath_sig(args);
 	ret = ret || restore_timerslack(args);
@@ -2999,6 +3003,10 @@ __visible long __export_restore_task(struct task_restore_args *args)
 	 * thus restore* creds _after_ all of the above.
 	 */
 	ret = restore_creds(args->t->creds_args, args->proc_fd, args->lsm_type, args->uid);
+	if (fault_injected(FI_RESTORE_CREDS_BUG)) {
+		pr_err("fault injection: restore_creds failure\n");
+		ret = -1;
+	}
 	ret = ret || restore_dumpable_flag(&args->mm);
 	ret = ret || restore_pdeath_sig(args->t);
 	ret = ret || restore_timerslack(args->t);
