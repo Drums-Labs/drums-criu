@@ -230,6 +230,54 @@ static int restore_switch_stage(int next_stage)
 	return restore_wait_inprogress_tasks();
 }
 
+/*
+ * Wait for the CR_STATE_RESTORE_CREDS stage while every restored thread is
+ * our tracee (attach_to_tasks() has run and our SIGCHLD handler is gone).
+ * In this window the threads run restorer code with all signals blocked
+ * and no syscall tracing, so no ptrace stop and no exit is expected. A
+ * thread that faults here (BUG() after a failed restore_creds()) stops in
+ * signal-delivery-stop, which only we can reap: it never decrements
+ * nr_in_progress and nobody aborts the futex, so a plain futex wait never
+ * returns (a ~650 s hang ended only by the caller's timeout). Wait in short
+ * slices and peek, without reaping, for any child that stopped or exited.
+ */
+static int restore_wait_creds_stage(void)
+{
+	futex_t *np = &task_entries->nr_in_progress;
+
+	while (1) {
+		struct timespec to = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+		uint32_t v = futex_get(np);
+		siginfo_t si;
+
+		if ((v & FUTEX_ABORT_FLAG) || v == 0)
+			break;
+		sys_futex((uint32_t *)&np->raw.counter, FUTEX_WAIT, v, &to, NULL, 0);
+		v = futex_get(np);
+		if ((v & FUTEX_ABORT_FLAG) || v == 0)
+			break;
+
+		memset(&si, 0, sizeof(si));
+		if (waitid(P_ALL, 0, &si, WEXITED | WSTOPPED | WNOHANG | WNOWAIT | __WALL) < 0) {
+			if (errno == EINTR)
+				continue;
+			/* ECHILD: the restored tree is gone while tasks are still unreported */
+			pr_perror("waitid() while waiting for the creds stage (%d task(s) unreported)", (int)v);
+			futex_abort_and_wake(np);
+			return -1;
+		}
+		if (si.si_pid) {
+			pr_err("Task %d %s (signal/status %d, si_code %d) before the creds stage finished: %d task(s) never reported\n",
+			       si.si_pid, (si.si_code == CLD_TRAPPED || si.si_code == CLD_STOPPED) ? "stopped" : "died",
+			       si.si_status, si.si_code, (int)v);
+			futex_abort_and_wake(np);
+			return -1;
+		}
+	}
+
+	return restore_wait_inprogress_tasks();
+}
+
 static int restore_finish_ns_stage(int from, int to)
 {
 	if (root_ns_mask)
@@ -2502,7 +2550,8 @@ skip_ns_bouncing:
 	if (attach_to_tasks(root_seized))
 		goto out_kill_network_unlocked;
 
-	if (restore_switch_stage(CR_STATE_RESTORE_CREDS))
+	__restore_switch_stage(CR_STATE_RESTORE_CREDS);
+	if (restore_wait_creds_stage())
 		goto out_kill_network_unlocked;
 
 	timing_stop(TIME_RESTORE);
