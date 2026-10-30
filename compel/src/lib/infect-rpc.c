@@ -60,8 +60,11 @@ int parasite_wait_ack(int sockfd, unsigned int cmd, struct ctl_msg *m)
 int compel_rpc_sync(unsigned int cmd, struct parasite_ctl *ctl)
 {
 	struct ctl_msg m;
+	int ret;
 
-	if (parasite_wait_ack(ctl->tsock, cmd, &m))
+	ret = parasite_wait_ack(ctl->tsock, cmd, &m);
+	parasite_drain_log(ctl);
+	if (ret)
 		return -1;
 
 	if (m.err != 0) {
