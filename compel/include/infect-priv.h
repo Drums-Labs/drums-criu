@@ -40,6 +40,7 @@ struct parasite_ctl {
 	void *args;	   /* address for arguments */
 	unsigned long args_size;
 	int tsock; /* transport socket for transferring fds */
+	int log_pipe; /* read end of the pipe the parasite logs to, or -1 */
 
 	struct parasite_blob_desc pblob;
 };
@@ -55,6 +56,7 @@ struct parasite_thread_ctl {
 
 struct ctl_msg;
 int parasite_wait_ack(int sockfd, unsigned int cmd, struct ctl_msg *m);
+void parasite_drain_log(struct parasite_ctl *ctl);
 
 extern void parasite_setup_regs(unsigned long new_ip, void *stack, user_regs_struct_t *regs);
 extern void *remote_mmap(struct parasite_ctl *ctl, void *addr, size_t length, int prot, int flags, int fd,
