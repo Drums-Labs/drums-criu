@@ -743,6 +743,22 @@ static int __ovl_upper_dir(struct ovl_index *ix, int root_fd, int dirfd, const c
 	return ret;
 }
 
+static int ovl_upper_add_mountpoint(struct ovl_index *uix, int root_fd, struct mount_info *m)
+{
+	struct stat st;
+	int fd, ret;
+
+	/* ns_mountpoint is "./..." (relative to the mntns root), as in ovl_index_get() */
+	fd = openat(root_fd, m->ns_mountpoint, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	ret = fstat(fd, &st);
+	close(fd);
+	if (ret || MKKDEV(major(st.st_dev), minor(st.st_dev)) != uix->s_dev)
+		return 0;
+	return ovl_idx_add(uix, st.st_ino, m->ns_mountpoint + 1, NULL);
+}
+
 static struct ovl_index *ovl_upper_index_get(struct mount_info *m, unsigned int s_dev)
 {
 	static struct ovl_index *uix;
@@ -770,6 +786,17 @@ static struct ovl_index *ovl_upper_index_get(struct mount_info *m, unsigned int 
 		pr_info("overlay index cache: no upper index (upper %s: %s)\n", upper, ufd < 0 ? strerror(errno) : "ok");
 		if (ufd >= 0)
 			close(ufd);
+		return NULL;
+	}
+	/*
+	 * The mountpoint itself first, as in ovl_index_get(): the root of the
+	 * merged view is a directory of the upper layer, so its inode number
+	 * belongs to this slot alone and the cache file never has it.  Chrome
+	 * and Electron watch "/" (they watch every component of a path), and
+	 * without this entry every such dump fell back to the full walk.
+	 */
+	if (ovl_upper_add_mountpoint(uix, root_fd, m)) {
+		close(ufd);
 		return NULL;
 	}
 	if (__ovl_upper_dir(uix, root_fd, ufd, m->ns_mountpoint + 1, OVL_WALK_MAX_DEPTH))
