@@ -486,7 +486,50 @@ static int join_peer_mntns(pid_t peer)
 	return 0;
 }
 
-/* In the forked child: take the client's cgroup, mount namespace and stdio, and turn its request into argv. */
+/*
+ * The server runs with a low oom_score_adj (the caller protects it from the
+ * OOM killer: one server serves every restore of its checkpoint). Its forked
+ * child must not pass that protection on to the restored tasks: criu writes
+ * a task's oom_score_adj only when the image holds a non-zero value, so every
+ * other task would inherit the server's. The child takes the client's value,
+ * as a criu run by the client itself would have.
+ */
+static int take_peer_oom_score_adj(pid_t peer)
+{
+	char path[64], buf[16];
+	ssize_t n;
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", peer);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		pr_perror("Can't open %s", path);
+		return -1;
+	}
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		pr_perror("Can't read %s", path);
+		return -1;
+	}
+	buf[n] = 0;
+	fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	if (fd < 0) {
+		pr_perror("Can't open /proc/self/oom_score_adj");
+		return -1;
+	}
+	if (write(fd, buf, strlen(buf)) < 0) {
+		pr_perror("Can't set oom_score_adj %s", buf);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	buf[strcspn(buf, "\n")] = 0;
+	pr_info("took the client's oom_score_adj %s\n", buf);
+	return 0;
+}
+
+/* In the forked child: take the client's cgroup, oom_score_adj, mount namespace and stdio, and turn its request into argv. */
 static int tmpl_child_setup(int c, char *buf, size_t len, int *fds, int nfds, pid_t peer, int *pargc, char ***pargv)
 {
 	char **argv;
@@ -498,7 +541,7 @@ static int tmpl_child_setup(int c, char *buf, size_t len, int *fds, int nfds, pi
 	signal(SIGCHLD, SIG_DFL);
 	tmpl_after_fork(NULL); /* criu's own helpers inherit no template */
 
-	if (join_peer_cgroup(peer) || join_peer_mntns(peer))
+	if (join_peer_cgroup(peer) || take_peer_oom_score_adj(peer) || join_peer_mntns(peer))
 		return -1;
 
 	for (i = 0; i < nfds && i < 3; i++) {
