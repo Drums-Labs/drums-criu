@@ -19,6 +19,7 @@
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -1509,8 +1510,20 @@ free_events:
 
 int call_in_child_process(int (*fn)(void *), void *arg)
 {
-	int status, ret = -1;
+	int status, ret = -1, dumpable;
 	pid_t pid;
+
+	/*
+	 * The child shares our mm, and the dumpable flag is the mm's: a child
+	 * that changes its credentials (setns() to a user namespace, setuid())
+	 * makes us not dumpable too. Our /proc files would then belong to the
+	 * root of the user namespace of the mm, which for a task forked by
+	 * criu is criu's, and the root of a container's user namespace could
+	 * no longer open them (oom_score_adj, another task's /proc dir). The
+	 * flag is put back after the child; the restorer sets the dumped value
+	 * at the end.
+	 */
+	dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
 	/*
 	 * Parent freezes till child exit, so child may use the same stack.
 	 * No SIGCHLD flag, so it's not need to block signal.
@@ -1523,6 +1536,11 @@ int call_in_child_process(int (*fn)(void *), void *arg)
 	errno = 0;
 	if (waitpid(pid, &status, __WALL) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
 		pr_err("Can't wait or bad status: errno=%d, status=%d\n", errno, status);
+		goto out;
+	}
+	if ((dumpable == 0 || dumpable == 1) && prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != dumpable &&
+	    prctl(PR_SET_DUMPABLE, dumpable, 0, 0, 0)) {
+		pr_perror("Can't put the dumpable flag back to %d", dumpable);
 		goto out;
 	}
 	ret = 0;
