@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <errno.h>
@@ -685,12 +686,71 @@ static int accept_tsock(struct parasite_ctl *ctl)
 	return 0;
 }
 
+/*
+ * The parasite runs in the victim, so it writes its log with the victim's
+ * limits. A write to a regular file at or past RLIMIT_FSIZE fails and queues
+ * a SIGXFSZ for the victim (rtkit-daemon runs with RLIMIT_FSIZE 0). The
+ * parasite runs with every signal blocked, so the signal stays pending and
+ * is delivered once the task is resumed after a pre-dump or a dump with
+ * --leave-running; its default action kills the task with a core dump.
+ *
+ * A pipe has no file size limit. When the log is a regular file the parasite
+ * gets the write end of a pipe and criu copies what it reads from the pipe
+ * into the log. The pipe is non-blocking, so a full pipe can only cost log
+ * lines, never stall the parasite, and is drained after every command.
+ */
+#define PARASITE_LOG_PIPE_SIZE (1 << 20)
+
+static int parasite_send_log_fd(struct parasite_ctl *ctl)
+{
+	int log_fd = ctl->ictx.log_fd, p[2], ret;
+	struct stat st;
+
+	if (log_fd < 0 || fstat(log_fd, &st) || !S_ISREG(st.st_mode))
+		return compel_util_send_fd(ctl, log_fd);
+
+	if (pipe2(p, O_CLOEXEC | O_NONBLOCK)) {
+		pr_perror("Can't create a log pipe for the parasite");
+		return -1;
+	}
+	/* Best effort: the default size is enough for what the parasite logs per command. */
+	if (fcntl(p[1], F_SETPIPE_SZ, PARASITE_LOG_PIPE_SIZE) < 0)
+		pr_debug("Can't grow the parasite log pipe: %m\n");
+
+	ret = compel_util_send_fd(ctl, p[1]);
+	close(p[1]);
+	if (ret) {
+		close(p[0]);
+		return -1;
+	}
+	ctl->log_pipe = p[0];
+	return 0;
+}
+
+void parasite_drain_log(struct parasite_ctl *ctl)
+{
+	char buf[4096];
+	ssize_t n, w, off;
+
+	if (ctl->log_pipe < 0)
+		return;
+
+	while ((n = read(ctl->log_pipe, buf, sizeof(buf))) > 0) {
+		for (off = 0; off < n; off += w) {
+			w = write(ctl->ictx.log_fd, buf + off, n - off);
+			if (w <= 0)
+				return;
+		}
+	}
+}
+
 static int parasite_init_daemon(struct parasite_ctl *ctl)
 {
 	struct parasite_init_args *args;
 	pid_t pid = ctl->rpid;
 	user_regs_struct_t regs;
 	struct ctl_msg m = {};
+	int ret;
 
 	*ctl->cmd = PARASITE_CMD_INIT_DAEMON;
 
@@ -725,12 +785,14 @@ static int parasite_init_daemon(struct parasite_ctl *ctl)
 	if (accept_tsock(ctl) < 0)
 		goto err;
 
-	if (compel_util_send_fd(ctl, ctl->ictx.log_fd))
+	if (parasite_send_log_fd(ctl))
 		goto err;
 
 	pr_info("Wait for parasite being daemonized...\n");
 
-	if (parasite_wait_ack(ctl->tsock, PARASITE_CMD_INIT_DAEMON, &m)) {
+	ret = parasite_wait_ack(ctl->tsock, PARASITE_CMD_INIT_DAEMON, &m);
+	parasite_drain_log(ctl);
+	if (ret) {
 		pr_err("Can't switch parasite %d to daemon mode %d\n", pid, m.err);
 		goto err;
 	}
@@ -1293,6 +1355,7 @@ struct parasite_ctl *compel_prepare_noctx(int pid, bool handle_rseq)
 	memset(ctl, 0, sizeof(*ctl));
 
 	ctl->tsock = -1;
+	ctl->log_pipe = -1;
 	ctl->ictx.log_fd = -1;
 
 	if (prepare_thread(pid, &ctl->orig, handle_rseq))
@@ -1566,7 +1629,10 @@ static int parasite_fini_seized(struct parasite_ctl *ctl)
 		return -1;
 	}
 
-	if (compel_stop_on_syscall(pid, __NR(rt_sigreturn, 0), __NR(rt_sigreturn, 1)))
+	ret = compel_stop_on_syscall(pid, __NR(rt_sigreturn, 0), __NR(rt_sigreturn, 1));
+	/* fini() logs its last line just before rt_sigreturn */
+	parasite_drain_log(ctl);
+	if (ret)
 		return -1;
 
 	/*
@@ -1632,6 +1698,9 @@ int compel_cure_local(struct parasite_ctl *ctl)
 {
 	int ret = 0;
 
+	parasite_drain_log(ctl);
+	close_safe(&ctl->log_pipe);
+
 	if (ctl->local_map) {
 		if (munmap(ctl->local_map, ctl->map_length)) {
 			pr_err("munmap failed (pid: %d)\n", ctl->rpid);
@@ -1679,6 +1748,7 @@ int compel_run_in_thread(struct parasite_thread_ctl *tctl, unsigned int cmd)
 	ret = parasite_run(pid, PTRACE_CONT, ctl->parasite_ip, stack, &regs, octx);
 	if (ret == 0)
 		ret = parasite_trap(ctl, pid, &regs, octx, true);
+	parasite_drain_log(ctl);
 	if (ret == 0)
 		ret = (int)REG_RES(regs);
 
