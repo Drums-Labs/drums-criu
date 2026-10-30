@@ -615,10 +615,13 @@ static void ovl_cache_write(struct ovl_index *ix)
 	struct ovl_ient **by;
 	uint64_t i, k = 0, off = 0;
 	char tmp[PATH_MAX];
+	static bool tried;
 	FILE *f;
 
-	if (!path || access(path, F_OK) == 0)
+	/* once per dump: every later miss would sort and write the whole index again */
+	if (!path || tried || access(path, F_OK) == 0)
 		return;
+	tried = true;
 	by = xmalloc(ix->n_entries * sizeof(*by));
 	if (!by)
 		return;
@@ -743,20 +746,42 @@ static int __ovl_upper_dir(struct ovl_index *ix, int root_fd, int dirfd, const c
 	return ret;
 }
 
+static int ovl_upper_add_mountpoint(struct ovl_index *uix, int root_fd, struct mount_info *m)
+{
+	struct stat st;
+	int fd, ret;
+
+	/* ns_mountpoint is "./..." (relative to the mntns root), as in ovl_index_get() */
+	fd = openat(root_fd, m->ns_mountpoint, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	ret = fstat(fd, &st);
+	close(fd);
+	if (ret || MKKDEV(major(st.st_dev), minor(st.st_dev)) != uix->s_dev)
+		return 0;
+	return ovl_idx_add(uix, st.st_ino, m->ns_mountpoint + 1, NULL);
+}
+
+/* one upper index per overlay mount: a dump can see several (slots of one lower, nested mount namespaces) */
+static struct ovl_index *ovl_upper_indexes;
+
 static struct ovl_index *ovl_upper_index_get(struct mount_info *m, unsigned int s_dev)
 {
-	static struct ovl_index *uix;
+	struct ovl_index *uix;
 	char upper[PATH_MAX], *p, *e;
 	int root_fd, ufd;
 
-	if (uix)
-		return (uix->mnt_id == m->mnt_id && uix->s_dev == s_dev && uix->state == 1) ? uix : NULL;
+	for (uix = ovl_upper_indexes; uix; uix = uix->next)
+		if (uix->mnt_id == m->mnt_id && uix->s_dev == s_dev)
+			return uix->state == 1 ? uix : NULL;
 	uix = xzalloc(sizeof(*uix));
 	if (!uix)
 		return NULL;
 	uix->mnt_id = m->mnt_id;
 	uix->s_dev = s_dev;
 	uix->state = -1;
+	uix->next = ovl_upper_indexes;
+	ovl_upper_indexes = uix;
 	p = m->options ? strstr(m->options, "upperdir=") : NULL;
 	if (!p)
 		return NULL;
@@ -772,6 +797,17 @@ static struct ovl_index *ovl_upper_index_get(struct mount_info *m, unsigned int 
 			close(ufd);
 		return NULL;
 	}
+	/*
+	 * The mountpoint itself first, as in ovl_index_get(): the root of the
+	 * merged view is a directory of the upper layer, so its inode number
+	 * belongs to this slot alone and the cache file never has it.  Chrome
+	 * and Electron watch "/" (they watch every component of a path), and
+	 * without this entry every such dump fell back to the full walk.
+	 */
+	if (ovl_upper_add_mountpoint(uix, root_fd, m)) {
+		close(ufd);
+		return NULL;
+	}
 	if (__ovl_upper_dir(uix, root_fd, ufd, m->ns_mountpoint + 1, OVL_WALK_MAX_DEPTH))
 		return NULL;
 	uix->state = 1;
@@ -779,7 +815,142 @@ static struct ovl_index *ovl_upper_index_get(struct mount_info *m, unsigned int 
 	return uix;
 }
 
-static char *ovl_lookup_path(struct mount_info *m, unsigned int s_dev, unsigned long i_ino)
+/*
+ * Resolve an overlay watch from its own file handle, without any walk.
+ *
+ * The kernel encodes an overlay inode (fdinfo "fhandle-type:f8") as three
+ * pad bytes and a struct ovl_fb (fs/overlayfs/overlayfs.h): version, magic
+ * 0xfb, len, flags, type, the uuid of the layer's filesystem, then the real
+ * file handle of the inode on that layer (its upper inode if flags has
+ * OVL_FH_FLAG_PATH_UPPER, else its lower inode).  The overlay itself cannot
+ * decode it (nfs_export is off), but the layer can: open_by_handle_at() on the
+ * layer directory named by upperdir= or lowerdir= gives the real inode, whose
+ * path below that directory is its path below the mountpoint.  The answer is
+ * used only if fstatat() of that path under the mount namespace root gives the
+ * watched (dev, ino), as for a cache hit; any other outcome (another
+ * namespace's paths, a disconnected dentry, a whiteout, an inode replaced in
+ * the upper layer) returns NULL and the caller goes on with its index.
+ * CRIU_OVL_HANDLE=0 in the environment turns this lookup off.
+ */
+#define OVL_FILEID_V1		0xf8
+#define OVL_FH_MAGIC		0xfb
+#define OVL_FH_FLAG_PATH_UPPER	(1 << 2)
+#define OVL_FH_WIRE_OFF		3	/* pad bytes before struct ovl_fb */
+#define OVL_FB_FID_OFF		21	/* version, magic, len, flags, type, uuid[16] */
+
+/* the n-th path of option @key (lowerdir= is ':'-separated), with the escapes of seq_show_option() undone */
+static int ovl_opt_path(const char *opts, const char *key, int n, char *buf, size_t size)
+{
+	size_t kl = strlen(key), o = 0;
+	const char *p = opts;
+	int seg = 0;
+
+	while (p && strncmp(p, key, kl)) {
+		p = strchr(p, ',');
+		if (p)
+			p++;
+	}
+	if (!p)
+		return -1;
+	for (p += kl; *p && *p != ','; p++) {
+		char c = *p;
+
+		if (c == '\\' && p[1]) {
+			if (p[1] >= '0' && p[1] <= '3' && p[2] >= '0' && p[2] <= '7' && p[3] >= '0' && p[3] <= '7') {
+				c = (p[1] - '0') * 64 + (p[2] - '0') * 8 + (p[3] - '0');
+				p += 3;
+			} else {
+				c = p[1];
+				p++;
+			}
+		} else if (c == ':') {
+			if (seg == n)
+				break;
+			seg++;
+			continue;
+		}
+		if (seg == n) {
+			if (o + 1 >= size)
+				return -1;
+			buf[o++] = c;
+		}
+	}
+	if (seg != n || o == 0)
+		return -1;
+	buf[o] = '\0';
+	return 0;
+}
+
+static char *ovl_fh_lookup(struct mount_info *m, unsigned int s_dev, unsigned long i_ino, const fh_t *h)
+{
+	const unsigned char *b = (const unsigned char *)h->__handle;
+	struct {
+		struct file_handle fh;
+		unsigned char buf[128];
+	} rh;
+	char layer[PATH_MAX], lroot[PATH_MAX], fpath[PATH_MAX];
+	unsigned int fb_len;
+	const char *env = getenv("CRIU_OVL_HANDLE");
+	bool upper;
+	int n;
+
+	if (env && !strcmp(env, "0")) /* A/B runs with the same binary */
+		return NULL;
+	if (h->type != OVL_FILEID_V1 || h->bytes > sizeof(h->__handle) || h->bytes < OVL_FH_WIRE_OFF + OVL_FB_FID_OFF + 1 ||
+	    b[OVL_FH_WIRE_OFF + 1] != OVL_FH_MAGIC || !m->options)
+		return NULL;
+	fb_len = b[OVL_FH_WIRE_OFF + 2];
+	if (fb_len <= OVL_FB_FID_OFF || OVL_FH_WIRE_OFF + fb_len > h->bytes || fb_len - OVL_FB_FID_OFF > sizeof(rh.buf))
+		return NULL;
+	upper = b[OVL_FH_WIRE_OFF + 3] & OVL_FH_FLAG_PATH_UPPER;
+	rh.fh.handle_bytes = fb_len - OVL_FB_FID_OFF;
+	rh.fh.handle_type = b[OVL_FH_WIRE_OFF + 4];
+	memcpy(rh.fh.f_handle, b + OVL_FH_WIRE_OFF + OVL_FB_FID_OFF, rh.fh.handle_bytes);
+
+	for (n = 0; upper ? n < 1 : true; n++) {
+		size_t ll;
+		int lfd, fd;
+		char *merged;
+
+		if (ovl_opt_path(m->options, upper ? "upperdir=" : "lowerdir=", n, layer, sizeof(layer)))
+			break;
+		if (layer[0] != '/')
+			continue;
+		lfd = open(layer, O_RDONLY | O_DIRECTORY | O_CLOEXEC); /* not O_PATH: open_by_handle_at() wants a real fd */
+		if (lfd < 0)
+			continue;
+		fd = syscall(__NR_open_by_handle_at, lfd, &rh.fh, O_PATH | O_CLOEXEC);
+		if (fd < 0 || read_fd_link(lfd, lroot, sizeof(lroot)) < 0 || read_fd_link(fd, fpath, sizeof(fpath)) < 0) {
+			pr_debug("overlay handle: ino %lx not opened on %s layer %s: %s\n", i_ino, upper ? "upper" : "lower", layer,
+				 strerror(errno));
+			if (fd >= 0)
+				close(fd);
+			close(lfd);
+			continue;
+		}
+		close(fd);
+		close(lfd);
+		ll = strlen(lroot);
+		if (!strcmp(lroot, "/"))
+			ll = 0;
+		if (strncmp(fpath, lroot, ll) || (fpath[ll] != '/' && fpath[ll] != '\0')) {
+			pr_debug("overlay handle: ino %lx: %s is not below layer %s\n", i_ino, fpath, lroot);
+			continue;
+		}
+		merged = xsprintf("%s%s", m->ns_mountpoint + 1, fpath + ll);
+		if (!merged)
+			return NULL;
+		if (ovl_path_is(m, s_dev, i_ino, merged)) {
+			pr_debug("overlay handle: hit ino %lx -> %s (%s layer %s)\n", i_ino, merged, upper ? "upper" : "lower", layer);
+			return merged;
+		}
+		pr_debug("overlay handle: ino %lx: %s does not resolve to it in the merged view\n", i_ino, merged);
+		xfree(merged);
+	}
+	return NULL;
+}
+
+static char *ovl_lookup_path(struct mount_info *m, unsigned int s_dev, unsigned long i_ino, const fh_t *h)
 {
 	const char *env = getenv("CRIU_OVL_INDEX");
 	struct ovl_index *ix;
@@ -809,8 +980,6 @@ static char *ovl_lookup_path(struct mount_info *m, unsigned int s_dev, unsigned 
 
 	if (ovl_cache_path()) {
 		const char *p = ovl_cache_find(i_ino);
-		struct ovl_index *uix;
-		struct ovl_ient *ue;
 
 		if (p && ovl_path_is(m, s_dev, i_ino, p)) {
 			ovl_cache.hits++;
@@ -821,6 +990,17 @@ static char *ovl_lookup_path(struct mount_info *m, unsigned int s_dev, unsigned 
 			ovl_cache.stale++;
 			pr_info("overlay index cache: stale entry ino %lx (%s)\n", i_ino, p);
 		}
+	}
+
+	/* before any walk, the upper index included: its cost grows with what the slot wrote */
+	cached = ovl_fh_lookup(m, s_dev, i_ino, h);
+	if (cached)
+		return cached;
+
+	if (ovl_cache_path()) {
+		struct ovl_index *uix;
+		struct ovl_ient *ue;
+
 		uix = ovl_upper_index_get(m, s_dev);
 		ue = uix ? ovl_idx_find(uix, i_ino) : NULL;
 		if (ue) {
@@ -889,7 +1069,7 @@ static char *alloc_openable(unsigned int s_dev, unsigned long i_ino, FhEntry *f_
 				pr_debug("\t\tHandle open failed on overlay,"
 					 " trying dir walk for %lx\n",
 					 i_ino);
-				ovl_path = ovl_lookup_path(m, s_dev, i_ino);
+				ovl_path = ovl_lookup_path(m, s_dev, i_ino, &handle);
 				if (ovl_path) {
 					if (root_ns_mask & CLONE_NEWNS) {
 						f_handle->has_mnt_id = true;

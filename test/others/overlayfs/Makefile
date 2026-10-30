@@ -9,9 +9,12 @@ run: run-inotify
 run-inotify: inotify_test
 	./run-inotify.sh
 
+run-ovl-index:
+	./run-ovl-index.sh
+
 clean:
 	umount -f overlay_test/z 2>/dev/null || true
 	umount -f ovl_inotify/merged 2>/dev/null || true
 	rm -rf overlay_test ovl_inotify output checkpoint inotify_test
 
-.PHONY: run run-inotify clean
+.PHONY: run run-inotify run-ovl-index clean
