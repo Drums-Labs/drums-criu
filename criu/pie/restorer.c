@@ -2388,6 +2388,11 @@ static int restore_pidns_for_children(struct task_restore_args *args)
 		return 0;
 	}
 
+	if (fault_injected(FI_RESTORE_PIDNS_FOR_CHILDREN)) {
+		pr_err("Fault injected: can't enter the pid namespace for children of %d\n", args->pidns_for_children);
+		return -1;
+	}
+
 	/* "<pid>/ns/pid", the number ends at the end of the buffer it is given */
 	n = std_vprint_num(path, sizeof(path) - sizeof("/ns/pid"), args->pidns_for_children, &s);
 	memcpy(s + n, "/ns/pid", sizeof("/ns/pid"));

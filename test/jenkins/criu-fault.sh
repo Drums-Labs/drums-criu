@@ -65,3 +65,7 @@ fi
 ./test/zdtm.py run -t zdtm/static/pthread00 --fault 9 --report report -f h || fail
 ./test/zdtm.py run -t zdtm/static/pthread00 --fault 9 --report report -f ns || fail
 ./test/zdtm.py run -t zdtm/static/pidns_nested02 --fault 9 --report report -f h || fail
+
+# A restorer that fails in a tree with ns_last_pid helpers (zombies, nested pid namespaces) must fail the restore, not hang (FI_RESTORE_PIDNS_FOR_CHILDREN)
+./test/zdtm.py run -t zdtm/static/userns_zombie01 --fault 11 --report report -f h || fail
+./test/zdtm.py run -t zdtm/static/userns_zombie01 --fault 11 --report report -f ns || fail
