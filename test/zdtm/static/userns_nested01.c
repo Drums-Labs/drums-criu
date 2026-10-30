@@ -176,7 +176,8 @@ const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
  *   R2  child of Z, init of P3 owned by UB, own session, with a thread
  *   With AppArmor, R1 and R2 are in the profile criu_test, as Chrome is in
  *   its own.
- *   K   child of Z in P1, own session, with a thread
+ *   K   child of Z in P1, own session, with a thread; it keeps
+ *       /proc/<Z>/fdinfo open, and every task has oom_score_adj 300
  *
  * T reads, for every task, which mount namespace it is in and its owner,
  * and the mounts under D in its mountinfo (mount point, root, type,
@@ -1922,6 +1923,10 @@ static int check_after(void)
 #endif
 
 #if VARIANT == 10
+/* The /proc/<Z>/fdinfo dir that K keeps open (see run_z()) */
+static char z_fdinfo[64];
+static int z_fdinfo_fd = -1;
+
 static void write_self(const char *name, const char *str)
 {
 	char path[64];
@@ -1989,7 +1994,23 @@ static void run_z(void)
 		if (r == 0)
 			run_r();
 	}
+	/*
+	 * K keeps /proc/<Z>/fdinfo open, as a Chrome helper keeps a /proc dir
+	 * of its zygote, and Z has the oom_score_adj of a Chrome renderer
+	 * (inherited by R1, R2 and K). Restore opens that dir in K and writes
+	 * the oom_score_adj in each task: both need the tasks it touches to
+	 * stay dumpable, and Z restores pid namespaces owned by UB, which made
+	 * it lose that flag (the root of a user namespace, as in the uns
+	 * flavor, then has no right on a task that is not dumpable).
+	 */
+	write_self("oom_score_adj", "300");
+	snprintf(z_fdinfo, sizeof(z_fdinfo), "/proc/%d/fdinfo", proc_pid());
+	z_fdinfo_fd = open(z_fdinfo, O_RDONLY | O_DIRECTORY);
+	if (z_fdinfo_fd < 0)
+		die(z_fdinfo);
 	fork_session(1, 0);
+	close(z_fdinfo_fd);
+	z_fdinfo_fd = -1;
 	start_thread();
 	ready_and_sleep();
 }
@@ -2266,6 +2287,9 @@ static int snap_ns(struct snap *s, pid_t pid)
 		return -1;
 	len += l;
 #if VARIANT == 10
+	if ((l = read_file_line(pid, "oom_score_adj", out + len, sizeof(out) - len)) < 0)
+		return -1;
+	len += l;
 	if (!access("/sys/kernel/security/apparmor", F_OK)) {
 		if ((l = read_file_line(pid, "attr/current", out + len, sizeof(out) - len)) < 0)
 			return -1;
