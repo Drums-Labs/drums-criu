@@ -13,6 +13,7 @@ enum faults {
 	FI_RESTORE_LATE,
 	FI_RESTORE_ATTACH,
 	FI_RESTORE_CREDS_BUG, /* the restorer fails restore_creds() and BUG()s, as a real creds failure does */
+	FI_DUMP_HELPER_EXITS_FIRST, /* a creds helper child of criu exits before criu waits for it */
 	/* not fatal */
 	FI_VDSO_TRAMPOLINES = 127,
 	FI_CHECK_OPEN_HANDLE = 128,

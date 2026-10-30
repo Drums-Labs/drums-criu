@@ -1047,6 +1047,8 @@ static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
 		_exit(0);
 	}
 	close(fd);
+	if (fault_injected(FI_DUMP_HELPER_EXITS_FIRST))
+		usleep(200 * 1000);
 	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
 		pr_err("Can't read the credentials of zombie %d\n", vpid(item));
 		goto out;
@@ -1133,6 +1135,8 @@ static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
 		_exit(parse_zombie_groups(item->pid->real, zc) ? 1 : 0);
 	}
 	close(fd);
+	if (fault_injected(FI_DUMP_HELPER_EXITS_FIRST))
+		usleep(200 * 1000);
 	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
 		pr_err("Can't read the groups of %d\n", item->pid->real);
 		goto out;
