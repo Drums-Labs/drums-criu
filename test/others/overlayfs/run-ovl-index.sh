@@ -14,7 +14,8 @@
 # slot) at the same path; no dump of the slot under test may fall back to the
 # full walk of the merged tree ("full walk" / "overlay index: building").
 # Cases:
-#   warm:   the cache file exists (written by an earlier dump)
+#   warm:   the cache file exists (written by an earlier dump), the lookup by
+#           file handle is off (CRIU_OVL_HANDLE=0): cache file + upper index
 #   nocache: CRIU_OVL_INDEX_CACHE names a file that does not exist and cannot
 #            be written (its directory is missing): every watch must be resolved
 #            without the walk, from the watch's own overlay file handle
@@ -79,16 +80,14 @@ dump() { # name cachefile [--leave-running]
 		fail "dump $n"
 		return 1
 	fi
-	grep -E "overlay index" "$T/img-$n/dump.log" | grep -v " hit ino " | sed "s/^/  [$n] /" || true
+	grep -E "overlay index|overlay handle" "$T/img-$n/dump.log" | grep -v " hit ino " | sed "s/^/  [$n] /" || true
 }
 
-dump build "$T/cache.bin"      # a full walk is allowed here: there is no cache yet
+# (CRIU_OVL_HANDLE=0: no lookup by file handle, so the walk runs and writes the cache)
+CRIU_OVL_HANDLE=0 dump build "$T/cache.bin"
 PROC_PID=""
 umount "$T/merged"
-if [ ! -s "$T/cache.bin" ]; then
-	echo "note: no cache file written (no walk was needed); writing one with the walk forced"
-	exit 1
-fi
+[ -s "$T/cache.bin" ] || { echo "FAIL: the first dump wrote no cache file"; exit 1; }
 
 # the slot under test: same path, its own upper (u1), and a second overlay
 # mount of the same lower (u2)
@@ -98,8 +97,8 @@ mkdir "$T/merged/newdir" "$T/merged2/newdir2"
 touch "$T/merged/etc/copied-up"      # copies etc up: a merged directory with a lower origin
 start "$T/merged" "$T/merged/a/b" "$T/merged/etc" "$T/merged/newdir" "$T/merged2/newdir2"
 
-# 2. warm cache: no walk
-dump warm "$T/cache.bin" --leave-running
+# 2. warm cache, without the lookup by file handle (cache file + upper index): no walk
+CRIU_OVL_HANDLE=0 dump warm "$T/cache.bin" --leave-running
 if walked "$T/img-warm/dump.log" > /dev/null; then
 	fail "warm: the dump fell back to the full walk:"
 	walked "$T/img-warm/dump.log"
