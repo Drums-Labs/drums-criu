@@ -1006,6 +1006,43 @@ out:
 }
 
 /*
+ * fork() a helper child of criu with SIGCHLD blocked until wait_helper() has reaped it. While a parasite is in a
+ * task, criu's SIGCHLD handler (parasite-syscall.c) reaps any child that exits and exits criu: a helper that exited
+ * before its waitpid() was taken for a dumpee that died and the dump failed ("PID exited with 0 unexpectedly").
+ * Under load this hit about 1 in 75 dumps of Chrome trees (dump_top_groups runs per task of a nested user ns).
+ */
+static pid_t fork_helper(sigset_t *oldmask)
+{
+	sigset_t block;
+	pid_t pid;
+
+	sigemptyset(&block);
+	sigaddset(&block, SIGCHLD);
+	if (sigprocmask(SIG_BLOCK, &block, oldmask)) {
+		pr_perror("Can't block SIGCHLD");
+		return -1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		pr_perror("Can't fork");
+		sigprocmask(SIG_SETMASK, oldmask, NULL);
+	}
+	return pid;
+}
+
+static pid_t wait_helper(pid_t pid, int *status, sigset_t *oldmask)
+{
+	pid_t ret;
+
+	if (fault_injected(FI_DUMP_HELPER_EXITS_FIRST))
+		usleep(200 * 1000);
+	ret = waitpid(pid, status, 0);
+	/* the pending SIGCHLD now finds nothing to reap */
+	sigprocmask(SIG_SETMASK, oldmask, NULL);
+	return ret;
+}
+
+/*
  * With --nested-pidns, keep the user namespace and the credentials of a
  * zombie: a zombie of a nested user namespace has the uids of its tasks,
  * not the ones of criu. A child of criu in the user namespace of the root
@@ -1016,6 +1053,7 @@ static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
 {
 	struct zombie_creds *zc;
 	int fd, status, ret = -1;
+	sigset_t oldmask;
 	CredsEntry *ce;
 	pid_t pid;
 
@@ -1030,9 +1068,8 @@ static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
 	if (fd < 0)
 		goto out;
 
-	pid = fork();
+	pid = fork_helper(&oldmask);
 	if (pid < 0) {
-		pr_perror("Can't fork");
 		close(fd);
 		goto out;
 	}
@@ -1047,9 +1084,7 @@ static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
 		_exit(0);
 	}
 	close(fd);
-	if (fault_injected(FI_DUMP_HELPER_EXITS_FIRST))
-		usleep(200 * 1000);
-	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
+	if (wait_helper(pid, &status, &oldmask) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
 		pr_err("Can't read the credentials of zombie %d\n", vpid(item));
 		goto out;
 	}
@@ -1104,6 +1139,7 @@ static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
 {
 	struct zombie_creds *zc;
 	int fd, status, ret = -1;
+	sigset_t oldmask;
 	pid_t pid;
 
 	if (!opts.nested_pidns || !item->ids || !root_item->ids ||
@@ -1120,9 +1156,8 @@ static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
 	if (fd < 0)
 		goto out;
 
-	pid = fork();
+	pid = fork_helper(&oldmask);
 	if (pid < 0) {
-		pr_perror("Can't fork");
 		close(fd);
 		goto out;
 	}
@@ -1135,9 +1170,7 @@ static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
 		_exit(parse_zombie_groups(item->pid->real, zc) ? 1 : 0);
 	}
 	close(fd);
-	if (fault_injected(FI_DUMP_HELPER_EXITS_FIRST))
-		usleep(200 * 1000);
-	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
+	if (wait_helper(pid, &status, &oldmask) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
 		pr_err("Can't read the groups of %d\n", item->pid->real);
 		goto out;
 	}
