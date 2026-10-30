@@ -1011,6 +1011,23 @@ out:
  * before its waitpid() was taken for a dumpee that died and the dump failed ("PID exited with 0 unexpectedly").
  * Under load this hit about 1 in 75 dumps of Chrome trees (dump_top_groups runs per task of a nested user ns).
  */
+/*
+ * In a helper child of criu: enter the user namespace of the root task,
+ * from an fd of it. setns() gives EINVAL when it is criu's own, and that is
+ * the only case it may fail: when the root task has its own user namespace
+ * (a container in a user namespace), ids read without entering it would be
+ * the ones of criu's user namespace, not the ones restore sets.
+ */
+static int enter_root_userns(int fd)
+{
+	if (!setns(fd, CLONE_NEWUSER))
+		return 0;
+	if (errno == EINVAL && !(root_ns_mask & CLONE_NEWUSER))
+		return 0;
+	pr_perror("Can't enter the user namespace of the root task");
+	return -1;
+}
+
 static pid_t fork_helper(sigset_t *oldmask)
 {
 	sigset_t block;
@@ -1074,11 +1091,8 @@ static int dump_zombie_creds(const struct pstree_item *item, TaskCoreEntry *tc)
 		goto out;
 	}
 	if (pid == 0) {
-		/* EINVAL: it is the user namespace of criu */
-		if (setns(fd, CLONE_NEWUSER) && errno != EINVAL) {
-			pr_perror("Can't enter the user namespace of the root task");
+		if (enter_root_userns(fd))
 			_exit(1);
-		}
 		if (parse_pid_status(vpid(item), &zc->cr.s, NULL) || parse_zombie_groups(vpid(item), zc))
 			_exit(1);
 		_exit(0);
@@ -1152,7 +1166,14 @@ static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
 		return -1;
 	}
 
-	fd = open_proc(vpid(root_item), "ns/user");
+	/*
+	 * A live task is read through criu's own /proc, where the root task
+	 * is its real pid: vpid(root_item) is its pid in its own pid
+	 * namespace (1 for a container init), which names another process
+	 * here, and the groups were read as seen from that one's user
+	 * namespace (criu's) instead of the root task's.
+	 */
+	fd = open_proc(root_item->pid->real, "ns/user");
 	if (fd < 0)
 		goto out;
 
@@ -1162,11 +1183,8 @@ static int dump_top_groups(const struct pstree_item *item, CredsEntry *ce)
 		goto out;
 	}
 	if (pid == 0) {
-		/* EINVAL: it is the user namespace of criu */
-		if (setns(fd, CLONE_NEWUSER) && errno != EINVAL) {
-			pr_perror("Can't enter the user namespace of the root task");
+		if (enter_root_userns(fd))
 			_exit(1);
-		}
 		_exit(parse_zombie_groups(item->pid->real, zc) ? 1 : 0);
 	}
 	close(fd);
