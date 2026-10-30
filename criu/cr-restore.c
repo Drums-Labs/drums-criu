@@ -3721,6 +3721,26 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 		task_args->pidns_for_children = ns->pid.init_pid ?: -1;
 	}
 
+	/*
+	 * Open the namespace to enter now, while the task still has the
+	 * credentials of criu. Every task exists once the forking stage is
+	 * over, but the init may enter its user namespace later than this
+	 * task enters its own: opening <init>/ns/pid from the restorer then
+	 * fails with EACCES, as the task has no CAP_SYS_PTRACE over a task
+	 * of the user namespace of criu.
+	 */
+	task_args->pidns_for_children_fd = -1;
+	if (task_args->pidns_for_children > 0) {
+		char path[32];
+
+		snprintf(path, sizeof(path), "%d/ns/pid", task_args->pidns_for_children);
+		task_args->pidns_for_children_fd = openat(get_service_fd(PROC_FD_OFF), path, O_RDONLY);
+		if (task_args->pidns_for_children_fd < 0) {
+			pr_perror("Can't open %s", path);
+			goto err;
+		}
+	}
+
 	task_args->proc_fd = dup(get_service_fd(PROC_FD_OFF));
 	if (task_args->proc_fd < 0) {
 		pr_perror("can't dup proc fd");

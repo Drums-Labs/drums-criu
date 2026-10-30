@@ -2372,9 +2372,7 @@ static int set_thread_cursors(struct task_restore_args *args, struct thread_rest
  */
 static int restore_pidns_for_children(struct task_restore_args *args)
 {
-	char path[32], *s;
 	long ret;
-	int fd, n;
 
 	if (!args->pidns_for_children)
 		return 0;
@@ -2393,19 +2391,12 @@ static int restore_pidns_for_children(struct task_restore_args *args)
 		return -1;
 	}
 
-	/* "<pid>/ns/pid", the number ends at the end of the buffer it is given */
-	n = std_vprint_num(path, sizeof(path) - sizeof("/ns/pid"), args->pidns_for_children, &s);
-	memcpy(s + n, "/ns/pid", sizeof("/ns/pid"));
-	fd = sys_openat(args->proc_fd, s, O_RDONLY, 0);
-	if (fd < 0) {
-		pr_err("Can't open %s: %d\n", s, fd);
-		return -1;
-	}
-
-	ret = sys_setns(fd, CLONE_NEWPID);
-	sys_close(fd);
+	/* criu opened <init>/ns/pid, see sigreturn_restore() */
+	ret = sys_setns(args->pidns_for_children_fd, CLONE_NEWPID);
+	sys_close(args->pidns_for_children_fd);
+	args->pidns_for_children_fd = -1;
 	if (ret) {
-		pr_err("Can't enter the pid namespace for children %s: %ld\n", s, ret);
+		pr_err("Can't enter the pid namespace for children of %d: %ld\n", args->pidns_for_children, ret);
 		return -1;
 	}
 

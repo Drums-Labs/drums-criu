@@ -250,6 +250,8 @@ struct task_restore_args {
 	 * of the one to enter. 0 if there is none.
 	 */
 	pid_t pidns_for_children;
+	/* The pid namespace of that init, opened by criu before the task left its user namespace, or -1 */
+	int pidns_for_children_fd;
 
 	/*
 	 * A task in a nested user namespace sets the tids of its threads
