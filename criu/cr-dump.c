@@ -578,6 +578,19 @@ static int dump_task_mm(const struct pstree_item *item, pid_t pid, const struct 
 	mme.thp_disabled = misc->thp_disabled;
 	mme.has_thp_disabled = true;
 
+	/*
+	 * Memory protection keys: the keys the mm has allocated (read by the
+	 * parasite) and every key a VMA carries. A restore allocates the same
+	 * keys before it gives the VMAs their keys back (pkey_mprotect).
+	 */
+	mme.pkeys_allocated = vmas_pkeys(mme.vmas, mme.n_vmas);
+	if (misc->pkeys_probed)
+		mme.pkeys_allocated |= misc->pkeys_allocated;
+	if (mme.pkeys_allocated) {
+		mme.has_pkeys_allocated = true;
+		pr_info("memory protection keys allocated: %#x\n", mme.pkeys_allocated);
+	}
+
 	mme.n_mm_saved_auxv = AT_VECTOR_SIZE;
 	mme.mm_saved_auxv = xmalloc(pb_repeated_size(&mme, mm_saved_auxv));
 	if (!mme.mm_saved_auxv)

@@ -72,12 +72,39 @@ static int mprotect_vmas(struct parasite_dump_pages_args *args)
 	return ret;
 }
 
+#if defined(CONFIG_X86_64) && defined(__x86_64__)
+static inline unsigned int rdpkru(void)
+{
+	unsigned int eax, edx, ecx = 0;
+
+	asm volatile(".byte 0x0f,0x01,0xee\n\t" : "=a"(eax), "=d"(edx) : "c"(ecx));
+	return eax;
+}
+
+static inline void wrpkru(unsigned int pkru)
+{
+	asm volatile(".byte 0x0f,0x01,0xef\n\t" : : "a"(pkru), "c"(0), "d"(0));
+}
+
+#define HAS_PKRU 1
+#else
+#define HAS_PKRU 0
+static inline unsigned int rdpkru(void)
+{
+	return 0;
+}
+static inline void wrpkru(unsigned int pkru)
+{
+}
+#endif
+
 static int dump_pages(struct parasite_dump_pages_args *args)
 {
 	int p, ret, tsock;
 	struct iovec *iovs;
 	int off, nr_segs;
 	unsigned long spliced_bytes = 0;
+	unsigned int pkru = 0;
 
 	tsock = parasite_get_rpc_sock();
 	p = recv_fd(tsock);
@@ -89,9 +116,20 @@ static int dump_pages(struct parasite_dump_pages_args *args)
 	nr_segs = args->nr_segs;
 	if (nr_segs > UIO_MAXIOV)
 		nr_segs = UIO_MAXIOV;
+	/*
+	 * vmsplice() takes the pages with this thread's access rights, so a
+	 * page under a protection key the task's PKRU denies would fail with
+	 * EACCES: every key is opened while splicing, then PKRU is put back.
+	 */
+	if (HAS_PKRU && args->pkeys) {
+		pkru = rdpkru();
+		wrpkru(0);
+	}
 	while (1) {
 		ret = sys_vmsplice(p, &iovs[args->off + off], nr_segs, SPLICE_F_GIFT | SPLICE_F_NONBLOCK);
 		if (ret < 0) {
+			if (HAS_PKRU && args->pkeys)
+				wrpkru(pkru);
 			sys_close(p);
 			pr_err("Can't splice pages to pipe (%d/%d/%d)\n", ret, nr_segs, args->off + off);
 			return -1;
@@ -103,6 +141,8 @@ static int dump_pages(struct parasite_dump_pages_args *args)
 		if (off + nr_segs > args->nr_segs)
 			nr_segs = args->nr_segs - off;
 	}
+	if (HAS_PKRU && args->pkeys)
+		wrpkru(pkru);
 	if (spliced_bytes != args->nr_pages * PAGE_SIZE) {
 		sys_close(p);
 		pr_err("Can't splice all pages to pipe (%ld/%ld)\n", spliced_bytes, args->nr_pages);
@@ -282,6 +322,55 @@ static int dump_membarrier_compat(int *membarrier_registration_mask)
 	return 0;
 }
 
+#if defined(CONFIG_X86_64) && defined(__x86_64__)
+/*
+ * The memory protection keys allocated in the task's mm. The kernel has no
+ * interface that reads its allocation map, so take every free key with
+ * pkey_alloc(), note which ones it handed out, and give them back: the
+ * allocated keys are the rest. pkey_alloc() writes the access rights of the
+ * key it returns into this thread's PKRU, so PKRU is put back as it was (the
+ * dump read it from the task's FPU state before the parasite ran; a task left
+ * running after the dump must not see it change either).
+ */
+static int dump_pkeys(struct parasite_dump_misc *args)
+{
+	unsigned int pkru = rdpkru(), free_keys = 0, all = 0;
+	long k;
+	int i;
+
+	for (i = 1; i < 16; i++)
+		all |= 1u << i;
+	while (1) {
+		k = sys_pkey_alloc(0, 0);
+		if (k < 0)
+			break;
+		if (k >= 16) {
+			sys_pkey_free(k);
+			pr_err("pkey_alloc returned key %ld\n", k);
+			wrpkru(pkru);
+			return -1;
+		}
+		free_keys |= 1u << k;
+	}
+	for (i = 1; i < 16; i++)
+		if (free_keys & (1u << i))
+			sys_pkey_free(i);
+	wrpkru(pkru);
+	if (k != -ENOSPC) {
+		pr_err("pkey_alloc failed with %ld\n", k);
+		return -1;
+	}
+	args->pkeys_allocated = all & ~free_keys;
+	args->pkeys_probed = true;
+	return 0;
+}
+#else
+static int dump_pkeys(struct parasite_dump_misc *args)
+{
+	return 0;
+}
+#endif
+
 static int dump_misc(struct parasite_dump_misc *args)
 {
 	int ret;
@@ -312,6 +401,8 @@ static int dump_misc(struct parasite_dump_misc *args)
 	ret = sys_prctl(PR_GET_CHILD_SUBREAPER, (unsigned long)&args->child_subreaper, 0, 0, 0);
 	if (ret)
 		pr_err("PR_GET_CHILD_SUBREAPER failed (%d)\n", ret);
+	else if (args->probe_pkeys)
+		ret = dump_pkeys(args);
 
 	return ret;
 }

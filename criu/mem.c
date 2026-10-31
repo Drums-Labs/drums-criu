@@ -327,6 +327,7 @@ prep_dump_pages_args(struct parasite_ctl *ctl, struct vm_area_list *vma_area_lis
 
 	p_vma = pargs_vmas(args);
 	args->nr_vmas = 0;
+	args->pkeys = pkeys_supported();
 
 	list_for_each_entry(vma, &vma_area_list->h, list) {
 		if (!vma_area_is_private(vma, kdat.task_size))
@@ -1755,6 +1756,36 @@ int prepare_mappings(struct pstree_item *t)
 
 out:
 	return ret;
+}
+
+bool pkeys_supported(void)
+{
+#if defined(CONFIG_X86_64) && defined(__NR_pkey_alloc)
+	static int cached = -1;
+
+	if (cached < 0) {
+		long k = syscall(__NR_pkey_alloc, 0, 0);
+
+		cached = k > 0;
+		if (k > 0)
+			syscall(__NR_pkey_free, k);
+		pr_debug("memory protection keys %ssupported\n", cached ? "" : "not ");
+	}
+	return cached;
+#else
+	return false;
+#endif
+}
+
+u32 vmas_pkeys(VmaEntry **vmas, size_t n)
+{
+	u32 m = 0;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (vmas[i]->has_pkey && vmas[i]->pkey && vmas[i]->pkey < 32)
+			m |= 1u << vmas[i]->pkey;
+	return m;
 }
 
 bool vma_has_guard_gap_hidden(struct vma_area *vma)

@@ -854,6 +854,20 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 				BUG_ON(!vma_area);
 				parse_vma_vmflags(&str[9], vma_area);
 				continue;
+			} else if (!strncmp(str, "ProtectionKey:", 14)) {
+				unsigned int pkey;
+
+				BUG_ON(!vma_area);
+				if (sscanf(str + 14, "%u", &pkey) != 1) {
+					pr_err("Can't parse: %s\n", str);
+					goto err;
+				}
+				/* key 0 is every mapping's default: only another key is kept */
+				if (pkey) {
+					vma_area->e->has_pkey = true;
+					vma_area->e->pkey = pkey;
+				}
+				continue;
 			} else
 				continue;
 		}
