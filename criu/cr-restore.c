@@ -2909,6 +2909,12 @@ static int prepare_mm(pid_t pid, struct task_restore_args *args)
 
 	args->thp_disabled = mm->has_thp_disabled && mm->thp_disabled;
 
+	args->pkeys_allocated = (mm->has_pkeys_allocated ? mm->pkeys_allocated : 0) | vmas_pkeys(mm->vmas, mm->n_vmas);
+	if (args->pkeys_allocated && !pkeys_supported()) {
+		pr_err("The image uses memory protection keys (%#x) but this host has none\n", args->pkeys_allocated);
+		goto out;
+	}
+
 	ret = 0;
 out:
 	return ret;
