@@ -1,0 +1,3 @@
+#!/bin/bash
+# memory protection keys: the CPU has them and the kernel enabled them
+grep -qw ospke /proc/cpuinfo || exit 1
