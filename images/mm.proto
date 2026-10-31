@@ -32,4 +32,6 @@ message mm_entry {
 	optional int32	dumpable	= 15;
 	repeated aio_ring_entry	aios	= 16;
 	optional bool thp_disabled	= 17;
+	/* memory protection keys allocated in the mm (pkey_alloc), bit N = key N */
+	optional uint32	pkeys_allocated	= 18 [(criu).hex = true];
 }
