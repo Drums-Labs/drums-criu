@@ -1195,6 +1195,59 @@ static int enable_uffd(int uffd, unsigned long addr, unsigned long len)
 	return 0;
 }
 
+/*
+ * Memory protection keys: allocate the keys the dumped mm had, then give each
+ * VMA its key. An app that keeps memory under a key (Chrome's PartitionAlloc
+ * thread isolation, V8) calls pkey_mprotect() with that key again later; in an
+ * mm where it is not allocated that fails with EINVAL, and Chrome crashes on
+ * the failed check (SIGILL). A fresh mm (this task was forked from criu, which
+ * allocates none) hands keys out lowest first, so the keys come back with the
+ * same numbers; the ones taken on the way are freed. PKRU comes back with the
+ * rest of each thread's FPU state at sigreturn.
+ */
+static int restore_pkeys(struct task_restore_args *args)
+{
+#ifdef CONFIG_X86_64
+	unsigned int want = args->pkeys_allocated & ~1u, got = 0, extra = 0;
+	VmaEntry *vma_entry;
+	long k, ret;
+	int i;
+
+	while ((got & want) != want) {
+		k = sys_pkey_alloc(0, 0);
+		if (k < 0 || k >= 32) {
+			pr_err("pkey_alloc: %ld (keys wanted 0x%x, got 0x%x)\n", k, want, got);
+			return -1;
+		}
+		if (want & (1u << k))
+			got |= 1u << k;
+		else
+			extra |= 1u << k;
+	}
+	for (i = 0; i < 32; i++)
+		if (extra & (1u << i))
+			sys_pkey_free(i);
+
+	for (i = 0; i < args->vmas_n; i++) {
+		vma_entry = args->vmas + i;
+		if (!vma_entry->has_pkey || !vma_entry->pkey)
+			continue;
+		if (!(vma_entry_is(vma_entry, VMA_AREA_REGULAR)))
+			continue;
+		ret = sys_pkey_mprotect(decode_pointer(vma_entry->start), vma_entry_len(vma_entry), vma_entry->prot,
+					vma_entry->pkey);
+		if (ret) {
+			pr_err("pkey_mprotect(%" PRIx64 ", %" PRIu64 ", %x, %u) failed with %ld\n", vma_entry->start,
+			       vma_entry_len(vma_entry), vma_entry->prot, vma_entry->pkey, ret);
+			return -1;
+		}
+	}
+	if (want)
+		pr_info("memory protection keys 0x%x allocated\n", want);
+#endif
+	return 0;
+}
+
 static int vma_remap(VmaEntry *vma_entry, int uffd)
 {
 	unsigned long src = vma_premmaped_start(vma_entry);
@@ -2662,6 +2715,13 @@ __visible long __export_restore_task(struct task_restore_args *args)
 
 		sys_mprotect(decode_pointer(vma_entry->start), vma_entry_len(vma_entry), vma_entry->prot);
 	}
+
+	/*
+	 * Memory protection keys, with the VMAs in place and their final
+	 * protections set.
+	 */
+	if (restore_pkeys(args))
+		goto core_restore_end;
 
 	/*
 	 * Now when all VMAs are in their places time to set

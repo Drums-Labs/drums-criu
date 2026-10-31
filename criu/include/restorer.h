@@ -170,6 +170,7 @@ struct task_restore_args {
 
 	int uffd;
 	bool thp_disabled;
+	u32 pkeys_allocated; /* memory protection keys to allocate, bit N = key N; VMAs carry theirs in vma_entry.pkey */
 
 	/* threads restoration */
 	int nr_threads;				 /* number of threads */
