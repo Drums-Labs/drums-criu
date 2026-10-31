@@ -77,6 +77,7 @@ TST_NOFILE	:=				\
 		pipe_owner			\
 		pthread00			\
 		restartblock01			\
+		pkey01				\
 		pthread00-pac			\
 		pthread01			\
 		pthread02			\
