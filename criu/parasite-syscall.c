@@ -237,6 +237,9 @@ int parasite_dump_misc_seized(struct parasite_ctl *ctl, struct parasite_dump_mis
 
 	ma = compel_parasite_args(ctl, struct parasite_dump_misc);
 	ma->has_membarrier_get_registrations = kdat.has_membarrier_get_registrations;
+	ma->probe_pkeys = pkeys_supported();
+	ma->pkeys_probed = false;
+	ma->pkeys_allocated = 0;
 	if (compel_rpc_call_sync(PARASITE_CMD_DUMP_MISC, ctl) < 0)
 		return -1;
 
