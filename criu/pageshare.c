@@ -134,10 +134,58 @@ static bool in_subtree(struct pstree_item *root, unsigned int id)
 	return false;
 }
 
+/*
+ * Each process keeps the mark state of every region (dontfork, gone) and calls madvise() only for a change: a forking
+ * task used to madvise all regions twice per fork (about 140 calls walking thousands of template VMAs), and that was
+ * a large part of the ~5 ms each fork of a desktop restore took.
+ */
 static void tmpl_mark(struct tmpl_task *t, bool fork)
 {
-	if (t->len && madvise((void *)t->base, t->len, fork ? MADV_DOFORK : MADV_DONTFORK) && errno != ENOMEM)
-		pr_perror("madvise %s on the template of %u", fork ? "DOFORK" : "DONTFORK", t->id);
+	if (!t->len || t->gone || t->dontfork == !fork)
+		return;
+	if (madvise((void *)t->base, t->len, fork ? MADV_DOFORK : MADV_DONTFORK)) {
+		if (errno == ENOMEM)
+			t->gone = true;
+		else
+			pr_perror("madvise %s on the template of %u", fork ? "DOFORK" : "DONTFORK", t->id);
+		return;
+	}
+	t->dontfork = !fork;
+}
+
+/*
+ * In a task forked from a parent that marked the regions: what was MADV_DONTFORK there was not copied here.
+ */
+void tmpl_task_start(struct pstree_item *self)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++)
+		if (tmpl_tasks[i].dontfork)
+			tmpl_tasks[i].gone = true;
+	tmpl_after_fork(self);
+}
+
+/*
+ * In the parent, right after it forked @child: the child's subtree holds its regions now, and the parent never maps
+ * them again, so it unmaps them.  Every later fork of this parent then copies (and skips) fewer VMAs.
+ */
+void tmpl_forked(struct pstree_item *child)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++) {
+		struct tmpl_task *t = &tmpl_tasks[i];
+
+		if (!t->len || t->gone || !in_subtree(child, t->id))
+			continue;
+		if (current && (unsigned int)vpid(current) == t->id)
+			continue;
+		if (munmap((void *)t->base, t->len))
+			pr_perror("munmap the template of %u after forking %d", t->id, vpid(child));
+		else
+			t->gone = true;
+	}
 }
 
 void tmpl_before_fork(struct pstree_item *child)

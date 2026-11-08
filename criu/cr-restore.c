@@ -1345,6 +1345,8 @@ static inline int fork_with_pid(struct pstree_item *item)
 		int e = errno;
 
 		tmpl_after_fork(current);
+		if (ret > 0)
+			tmpl_forked(item);
 		errno = e;
 	}
 
@@ -1753,7 +1755,7 @@ static int __restore_task_with_children(void *_arg)
 
 	/* Helpers this task forks before its children inherit no template */
 	if (tmpl_child)
-		tmpl_after_fork(current);
+		tmpl_task_start(current);
 
 	if (current != root_item) {
 		char buf[12];
