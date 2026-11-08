@@ -1,0 +1,1 @@
+{'flavor': 'uns', 'flags': 'suid', 'ropts': '--userns-remap u:200000:1200000:50000 --userns-remap g:500000:1500000:100000'}
