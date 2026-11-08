@@ -647,6 +647,25 @@ usually need to be escaped from shell.
 *-d*, *--restore-detached*::
     Detach *criu* itself once restore is complete.
 
+*--userns-remap* [**u:**|**g:**]__from__**:**__to__**:**__count__::
+    Restore the tree with other host ids for the user namespace of the
+    root task. Host uids and gids __from__ .. __from__+__count__-1 of its
+    *uid_map* and *gid_map* become __to__ .. __to__+__count__-1; the ids
+    inside the namespace stay the same. With the prefix *u:* only the
+    uid_map is changed, with *g:* only the gid_map. The option can be
+    repeated; ranges of the same ids may not overlap. The restore fails if
+    an extent of a map is partly inside __from__ .. __from__+__count__-1,
+    if a range matches no extent, or if the root task has no user
+    namespace of its own.
++
+Only the maps change. Task credentials, the owners of ghost files, tmpfs
+contents, sockets, ttys and SysV IPC objects are kept in the images as seen
+inside the namespace, and nested user namespaces as seen from their parent,
+so they follow the new maps. Files outside the images (the root filesystem
+of the tree) are not changed: the caller gives them owners in the new range
+(for example by shifting a copy of an overlay upper layer) or an idmapped
+mount.
+
 *-s*, *--leave-stopped*::
     Leave tasks in stopped state after restore (rather than resuming
     their execution).
