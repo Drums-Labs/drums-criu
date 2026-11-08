@@ -701,6 +701,10 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 	if (req->lsm_mount_context)
 		SET_CHAR_OPTS(lsm_mount_context, req->lsm_mount_context);
 
+	for (i = 0; i < req->n_userns_remap; i++)
+		if (add_userns_remap(req->userns_remap[i]))
+			goto err;
+
 	if (req->has_timeout)
 		opts.timeout = req->timeout;
 
