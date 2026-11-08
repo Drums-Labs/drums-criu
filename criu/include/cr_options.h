@@ -142,6 +142,15 @@ enum criu_mode {
 	CR_SHOW_DEPRECATED,
 };
 
+/* One --userns-remap FROM:TO:COUNT, for uids, gids or both */
+struct userns_remap {
+	unsigned int from;
+	unsigned int to;
+	unsigned int count;
+	bool uid;
+	bool gid;
+};
+
 struct cr_options {
 	int final_state;
 	int check_extra_features;
@@ -213,6 +222,12 @@ struct cr_options {
 	int allow_uprobes;
 	/* Dump pid namespaces nested below the one of the root task */
 	int nested_pidns;
+	/*
+	 * --userns-remap: on restore, move the host ids of the user namespace of
+	 * the root task (the lower_first of its uid_map and gid_map extents).
+	 */
+	struct userns_remap *userns_remap;
+	unsigned int n_userns_remap;
 
 	/*
 	 * When we scheduler for removal some functionality we first
