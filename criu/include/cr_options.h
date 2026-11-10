@@ -207,6 +207,18 @@ struct cr_options {
 	int tcp_skip_in_flight;
 	bool lazy_pages;
 	char *template_server;
+	/*
+	 * --prev-images-uptime USEC: the uptime (as /proc/uptime, in microseconds) at which the parent images became
+	 * this tree's soft-dirty base.  For a base that is not a dump of the tree but the images it was restored from,
+	 * whose soft-dirty bits were cleared before it resumed: tasks started after that moment are pid reuse.
+	 */
+	unsigned long long prev_images_uptime;
+	/*
+	 * --parent-template-only: an incremental dump refers to its parent only for the VMAs a memory template holds
+	 * (private anonymous, tmpl_vma_eligible); every other VMA's pages are dumped in full, so a template restore,
+	 * whose restorer reads those pages straight from this image's pages file, never needs the parent for them.
+	 */
+	int parent_template_only;
 	char *work_dir;
 	int network_lock_method;
 	int skip_file_rwx_check;

@@ -415,7 +415,7 @@ static int detect_pid_reuse(struct pstree_item *item, struct proc_pid_stat *pps,
 	if (pidfd_store_ready())
 		return pidfd_store_check_pid_reuse(item->pid->real);
 
-	if (!parent_ie || !parent_ie->has_dump_uptime) {
+	if (!opts.prev_images_uptime && (!parent_ie || !parent_ie->has_dump_uptime)) {
 		pr_err("Pid-reuse detection failed: parent inventory has no uptime\n");
 		return -1;
 	}
@@ -433,7 +433,7 @@ static int detect_pid_reuse(struct pstree_item *item, struct proc_pid_stat *pps,
 			return -1;
 	}
 
-	dump_ticks = parent_ie->dump_uptime / (USEC_PER_SEC / tps);
+	dump_ticks = (opts.prev_images_uptime ? opts.prev_images_uptime : parent_ie->dump_uptime) / (USEC_PER_SEC / tps);
 
 	if (pps->start_time >= dump_ticks) {
 		/* Print "*" if unsure */
@@ -517,6 +517,10 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma, str
 		if ((parent_predump_mode == PRE_DUMP_READ && opts.pre_dump_mode == PRE_DUMP_SPLICE) || !pre_dump)
 			has_parent = false;
 	}
+
+	/* a template restore takes only template VMAs from the template; the rest must be in this image itself */
+	if (has_parent && opts.parent_template_only && !pre_dump && !tmpl_vma_eligible(vma->e))
+		has_parent = false;
 
 	/*
 	 * We want to completely ignore these VMA types on the pre-dump:
@@ -1553,7 +1557,11 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 	ret = open_page_read(vpid(t), &pr, PR_TASK);
 	if (ret <= 0)
 		return -1;
-	if (!pr.pieok) {
+	/*
+	 * An incremental image (a parent chain) is fine as long as every page the restorer reads is in this image's own
+	 * pages file: pages in the parent are accepted below only inside template VMAs, which the template provides.
+	 */
+	if (!pr.pieok && !(pr.parent && !pr.streamed && !opts.lazy_pages)) {
 		pr_err("Task %d: the page read can not feed the restorer; not supported with a template\n", vpid(t));
 		goto err;
 	}
@@ -1625,11 +1633,6 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 
 		va = (unsigned long)decode_pointer(pr.pe->vaddr);
 		nr = pr.pe->nr_pages;
-		if (pagemap_in_parent(pr.pe)) {
-			pr_err("Incremental images are not supported with a template\n");
-			ret = -1;
-			break;
-		}
 		while (i < nr) {
 			unsigned long len;
 
@@ -1641,6 +1644,11 @@ static int tmpl_prepare_mappings(struct pstree_item *t)
 			if (va < vma->e->start || !vma_area_is_private(vma, kdat.task_size))
 				goto err_addr;
 			len = min_t(unsigned long, (nr - i) * PAGE_SIZE, vma->e->end - va);
+			if (pagemap_in_parent(pr.pe) && !(vma_area_is(vma, VMA_PREMMAPED) && !vma->page_bitmap)) {
+				pr_err("Task %d: pages %#lx+%lu are in a parent image outside the template VMAs (dump with --parent-template-only)\n",
+				       vpid(t), va, len / PAGE_SIZE);
+				goto err;
+			}
 			if (vma_area_is(vma, VMA_PREMMAPED) && vma->page_bitmap) {
 				/* a premap slot (premap_private_vma allocated the bitmap): read its pages in */
 				void *dst = (void *)(decode_pointer(vma->premmaped_addr) + (va - vma->e->start));
