@@ -340,6 +340,54 @@ static int tmpl_jobs_run(struct tmpl_jobs *j, int nthreads)
 	return 0;
 }
 
+/*
+ * Pages an incremental image keeps in its parent (criu dump --prev-images-dir, as a capture on top of the images the
+ * tree was restored from or last captured into): find each run in the parent chain, as read_parent_page() does, and
+ * plan a pread of it at its offset in the parent's pages image.  The parent readers only move forward, which holds
+ * because the entries of every task are visited in address order.  Returns 0, or -1 when a page is in no parent (the
+ * image is then not a complete snapshot: the template refuses it, as a restore would).
+ */
+static int tmpl_plan_parent(struct tmpl_jobs *j, struct page_read *pr, unsigned long va, unsigned long nr, char *dst,
+			    unsigned int id)
+{
+	struct page_read *ppr = pr->parent;
+
+	if (!ppr) {
+		pr_err("task %u: pages at %#lx are in a parent image, but there is no parent\n", id, va);
+		return -1;
+	}
+	while (nr) {
+		unsigned long p_nr;
+
+		if (ppr->seek_pagemap(ppr, va) <= 0) {
+			pr_err("task %u: page %#lx is missing in the parent pagemap\n", id, va);
+			return -1;
+		}
+		p_nr = ppr->pe->nr_pages - (va - ppr->pe->vaddr) / PAGE_SIZE;
+		if (p_nr > nr)
+			p_nr = nr;
+		if (pagemap_in_parent(ppr->pe)) {
+			if (tmpl_plan_parent(j, ppr, va, p_nr, dst, id))
+				return -1;
+			ppr->skip_pages(ppr, p_nr * PAGE_SIZE);
+		} else if (pagemap_present(ppr->pe) && !ppr->pe->blocks && img_raw_fd(ppr->pi) >= 0) {
+			if (tmpl_job_add(j, dst, p_nr * PAGE_SIZE, ppr->pi_off, img_raw_fd(ppr->pi)))
+				return -1;
+			ppr->skip_pages(ppr, p_nr * PAGE_SIZE);
+		} else if (pagemap_present(ppr->pe)) {
+			if (ppr->read_pages(ppr, va, p_nr, dst, 0) < 0)
+				return -1;
+		} else {
+			/* a hole or zero run in the parent: the template keeps it as never-touched memory (zero) */
+			ppr->skip_pages(ppr, p_nr * PAGE_SIZE);
+		}
+		nr -= p_nr;
+		va += p_nr * PAGE_SIZE;
+		dst += p_nr * PAGE_SIZE;
+	}
+	return 0;
+}
+
 /* Build one task's template: the eligible VMAs, contiguous and in VMA order, filled from the pages image. */
 static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int *nvmas)
 {
@@ -467,12 +515,6 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 		unsigned long va = (unsigned long)decode_pointer(pr.pe->vaddr);
 		unsigned long nr = pr.pe->nr_pages, j = 0;
 
-		if (pagemap_in_parent(pr.pe)) {
-			pr_err("task %u: incremental images (pages in a parent) are not supported\n", id);
-			ret = -1;
-			break;
-		}
-
 		while (j < nr) {
 			VmaEntry *e = find_vma(mm, &cur, va);
 			unsigned long n;
@@ -486,8 +528,13 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 			if (addr_of[cur]) {
 				void *dst = (void *)(addr_of[cur] + (va - e->start));
 
-				if (plan && pagemap_present(pr.pe) && !pr.pe->blocks && !pagemap_in_parent(pr.pe) &&
-				    img_raw_fd(pr.pi) >= 0) {
+				if (pagemap_in_parent(pr.pe)) {
+					if (tmpl_plan_parent(&jobs, &pr, va, n, dst, id)) {
+						ret = -1;
+						break;
+					}
+					pr.skip_pages(&pr, n * PAGE_SIZE);
+				} else if (plan && pagemap_present(pr.pe) && !pr.pe->blocks && img_raw_fd(pr.pi) >= 0) {
 					if (tmpl_job_add(&jobs, dst, n * PAGE_SIZE, pr.pi_off, img_raw_fd(pr.pi))) {
 						ret = -1;
 						break;
