@@ -774,6 +774,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		{ "decompress-threads", required_argument, 0, 1104 },
 		{ "plugin-option", required_argument, 0, 1105 },
 		{ "template-server", required_argument, 0, 1106 },
+		{ "userns-remap", required_argument, 0, 1107 },
 		{},
 	};
 
@@ -934,6 +935,10 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 			break;
 		case 1106:
 			SET_CHAR_OPTS(template_server, optarg);
+			break;
+		case 1107:
+			if (add_userns_remap(optarg))
+				return 1;
 			break;
 		case 1043: {
 			int fd;
@@ -1329,6 +1334,11 @@ int check_options(void)
 		return 1;
 	}
 #endif
+
+	if (opts.n_userns_remap && opts.mode != CR_RESTORE) {
+		pr_err("Option --userns-remap is only valid on restore\n");
+		return 1;
+	}
 
 	if (opts.mntns_compat_mode && opts.mode != CR_RESTORE) {
 		pr_err("Option --mntns-compat-mode is only valid on restore\n");

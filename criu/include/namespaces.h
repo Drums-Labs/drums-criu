@@ -228,6 +228,8 @@ extern int restore_task_uts_ipc_ns(struct pstree_item *item);
 extern int read_nested_pid_ns_img(void);
 extern int rst_add_pid_for_children_ns_id(unsigned int id, struct pstree_item *i);
 extern int read_userns_tree(void);
+extern int add_userns_remap(const char *arg);
+extern int userns_remap_extents(UidGidExtent **map, size_t n, bool uid);
 extern bool rst_has_nested_userns(void);
 extern bool rst_init_of_userns_pidns(struct pstree_item *item);
 extern bool rst_net_ns_in_userns(struct pstree_item *item);

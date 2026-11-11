@@ -170,6 +170,8 @@ message criu_opts {
 	/* Plugin-owned namespaced options in PLUGIN.NAME[=VALUE] form. */
 	repeated string			plugin_options		= 77;
 	optional bool			stream			= 78;
+	/* --userns-remap, [u:|g:]FROM:TO:COUNT each. Restore-time only. */
+	repeated string			userns_remap		= 79;
 /*	optional bool			check_mounts		= 128;	*/
 }
 

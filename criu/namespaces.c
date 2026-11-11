@@ -12,6 +12,8 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <ctype.h>
+#include <stdint.h>
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1655,14 +1657,154 @@ int stop_usernsd(void)
 	return ret;
 }
 
+/*
+ * --userns-remap [u:|g:]FROM:TO:COUNT (restore only, repeatable): the host
+ * ids FROM..FROM+COUNT-1 of the user namespace of the root task become
+ * TO..TO+COUNT-1. Only the lower_first of the extents of its uid_map and
+ * gid_map change, right after its image is read, so the maps prepare_userns()
+ * writes are the new ones. Everything else in the images is kept as seen
+ * inside that namespace (task creds, file owners of ghost files, tmpfs
+ * contents, sockets, ttys, SysV IPC) or as seen from the parent of a nested
+ * user namespace (its maps and owner), so none of it is shifted.
+ */
+int add_userns_remap(const char *arg)
+{
+	struct userns_remap m = { .uid = true, .gid = true }, *n;
+	unsigned long long v[3];
+	const char *p = arg;
+	char *end;
+	unsigned int i;
+
+	if (p[0] == 'u' && p[1] == ':') {
+		m.gid = false;
+		p += 2;
+	} else if (p[0] == 'g' && p[1] == ':') {
+		m.uid = false;
+		p += 2;
+	}
+
+	for (i = 0; i < 3; i++) {
+		if (!isdigit((unsigned char)*p))
+			goto bad;
+		errno = 0;
+		v[i] = strtoull(p, &end, 10);
+		if (errno || end == p || *end != (i < 2 ? ':' : '\0'))
+			goto bad;
+		p = end + 1;
+	}
+	/* (uid_t)-1 is not an id */
+	if (v[2] == 0 || v[0] + v[2] > UINT32_MAX || v[1] + v[2] > UINT32_MAX)
+		goto bad;
+	m.from = v[0];
+	m.to = v[1];
+	m.count = v[2];
+
+	for (i = 0; i < opts.n_userns_remap; i++) {
+		struct userns_remap *o = &opts.userns_remap[i];
+
+		if (!((o->uid && m.uid) || (o->gid && m.gid)))
+			continue;
+		if ((unsigned long long)o->from + o->count > m.from && (unsigned long long)m.from + m.count > o->from) {
+			pr_err("--userns-remap %s overlaps another --userns-remap of the same ids\n", arg);
+			return -1;
+		}
+	}
+
+	n = xrealloc(opts.userns_remap, (opts.n_userns_remap + 1) * sizeof(*n));
+	if (!n)
+		return -1;
+	n[opts.n_userns_remap++] = m;
+	opts.userns_remap = n;
+	return 0;
+bad:
+	pr_err("--userns-remap %s: want [u:|g:]FROM:TO:COUNT with COUNT > 0 and no id above %u\n", arg, UINT32_MAX - 1);
+	return -1;
+}
+
+/* Apply opts.userns_remap to the uid (or gid) map of the root user namespace */
+int userns_remap_extents(UidGidExtent **map, size_t n, bool uid)
+{
+	const char *kind = uid ? "uid" : "gid";
+	unsigned int *lower = NULL, r;
+	bool *used = NULL;
+	int ret = -1;
+	size_t i, j;
+
+	if (!opts.n_userns_remap)
+		return 0;
+
+	lower = xmalloc(sizeof(*lower) * (n ? n : 1));
+	used = xzalloc(sizeof(*used) * opts.n_userns_remap);
+	if (!lower || !used)
+		goto out;
+
+	for (i = 0; i < n; i++) {
+		unsigned long long lo = map[i]->lower_first, hi = lo + map[i]->count;
+
+		lower[i] = map[i]->lower_first;
+		for (r = 0; r < opts.n_userns_remap; r++) {
+			struct userns_remap *m = &opts.userns_remap[r];
+			unsigned long long f = m->from, t = f + m->count;
+
+			if (!(uid ? m->uid : m->gid) || hi <= f || lo >= t)
+				continue;
+			if (lo < f || hi > t) {
+				pr_err("The %s_map extent %u %u %u of the root user namespace straddles --userns-remap %u:%u:%u\n",
+				       kind, map[i]->first, map[i]->lower_first, map[i]->count, m->from, m->to, m->count);
+				goto out;
+			}
+			lower[i] = m->to + (unsigned int)(lo - f);
+			used[r] = true;
+			break;
+		}
+	}
+
+	for (r = 0; r < opts.n_userns_remap; r++) {
+		struct userns_remap *m = &opts.userns_remap[r];
+
+		if ((uid ? m->uid : m->gid) && !used[r]) {
+			pr_err("--userns-remap %u:%u:%u matches no %s_map extent of the root user namespace\n", m->from, m->to,
+			       m->count, kind);
+			goto out;
+		}
+	}
+
+	for (i = 0; i < n; i++)
+		for (j = i + 1; j < n; j++)
+			if ((unsigned long long)lower[i] + map[i]->count > lower[j] &&
+			    (unsigned long long)lower[j] + map[j]->count > lower[i]) {
+				pr_err("--userns-remap makes the %s_map extents %u and %u overlap on the host\n", kind,
+				       map[i]->first, map[j]->first);
+				goto out;
+			}
+
+	for (i = 0; i < n; i++) {
+		if (lower[i] == map[i]->lower_first)
+			continue;
+		pr_info("userns remap: %s_map %u %u %u -> %u %u %u\n", kind, map[i]->first, map[i]->lower_first, map[i]->count,
+			map[i]->first, lower[i], map[i]->count);
+		map[i]->lower_first = lower[i];
+	}
+	ret = 0;
+out:
+	xfree(lower);
+	xfree(used);
+	return ret;
+}
+
 static int read_user_ns_img(void)
 {
 	struct ns_id *ns;
 	struct cr_img *img;
 	int ret;
 
-	if (!(root_ns_mask & CLONE_NEWUSER))
+	if (!(root_ns_mask & CLONE_NEWUSER)) {
+		if (opts.n_userns_remap) {
+			pr_err("--userns-remap: the root task has no user namespace of its own in the images\n");
+			return -1;
+		}
 		return 0;
+	}
 
 	ns = lookup_ns_by_id(root_item->ids->user_ns_id, &user_ns_desc);
 	if (!ns) {
@@ -1679,6 +1821,10 @@ static int read_user_ns_img(void)
 		pr_err("Can not read userns object\n");
 		return -1;
 	}
+
+	if (userns_remap_extents(ns->user.e->uid_map, ns->user.e->n_uid_map, true) ||
+	    userns_remap_extents(ns->user.e->gid_map, ns->user.e->n_gid_map, false))
+		return -1;
 
 	return 0;
 }
