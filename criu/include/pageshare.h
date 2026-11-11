@@ -32,6 +32,8 @@ struct tmpl_task {
 	unsigned long len;
 	unsigned int nr;
 	struct tmpl_vma *v;
+	bool dontfork; /* the region is MADV_DONTFORK in this process now */
+	bool gone;     /* this process does not map the region (not inherited, or dropped) */
 };
 
 extern bool tmpl_child;
@@ -45,6 +47,8 @@ struct pstree_item;
 /* Around each fork of a restored task: the child inherits only the template regions of its own subtree. */
 extern void tmpl_before_fork(struct pstree_item *child);
 extern void tmpl_after_fork(struct pstree_item *self);
+extern void tmpl_task_start(struct pstree_item *self);
+extern void tmpl_forked(struct pstree_item *child);
 
 /* Returns 0 only in a forked child, with the request's argv; never returns in the server unless it fails. */
 extern int tmpl_serve(int *argc, char ***argv);

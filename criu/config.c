@@ -768,12 +768,15 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		BOOL_OPT("ghost-fiemap", &opts.ghost_fiemap),
 		BOOL_OPT(OPT_ALLOW_UPROBES, &opts.allow_uprobes),
 		BOOL_OPT("nested-pidns", &opts.nested_pidns),
+		BOOL_OPT("parent-template-only", &opts.parent_template_only),
 		{ "compress", no_argument, 0, 'c' },
 		{ "compress-acceleration", required_argument, 0, 1102 },
 		{ "compress-block", required_argument, 0, 1103 },
 		{ "decompress-threads", required_argument, 0, 1104 },
 		{ "plugin-option", required_argument, 0, 1105 },
 		{ "template-server", required_argument, 0, 1106 },
+		{ "userns-remap", required_argument, 0, 1107 },
+		{ "prev-images-uptime", required_argument, 0, 1108 },
 		{},
 	};
 
@@ -932,8 +935,23 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 			if (cr_plugin_option_add_arg(optarg))
 				return 1;
 			break;
+		case 1108: {
+			char *end;
+
+			errno = 0;
+			opts.prev_images_uptime = strtoull(optarg, &end, 10);
+			if (errno || *end || !opts.prev_images_uptime) {
+				pr_err("--prev-images-uptime needs a positive number of microseconds\n");
+				return 1;
+			}
+			break;
+		}
 		case 1106:
 			SET_CHAR_OPTS(template_server, optarg);
+			break;
+		case 1107:
+			if (add_userns_remap(optarg))
+				return 1;
 			break;
 		case 1043: {
 			int fd;
@@ -1329,6 +1347,11 @@ int check_options(void)
 		return 1;
 	}
 #endif
+
+	if (opts.n_userns_remap && opts.mode != CR_RESTORE) {
+		pr_err("Option --userns-remap is only valid on restore\n");
+		return 1;
+	}
 
 	if (opts.mntns_compat_mode && opts.mode != CR_RESTORE) {
 		pr_err("Option --mntns-compat-mode is only valid on restore\n");

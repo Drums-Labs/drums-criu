@@ -1255,7 +1255,7 @@ static int vma_remap(VmaEntry *vma_entry, int uffd)
 	unsigned long len = vma_entry_len(vma_entry);
 	unsigned long guard = 0, tmp;
 
-	pr_info("Remap %lx->%lx len %lx\n", src, dst, len);
+	pr_debug("Remap %lx->%lx len %lx\n", src, dst, len);
 
 	/*
 	 * SHSTK VMAs are a bit special, in fact we create shstk vma right in the
