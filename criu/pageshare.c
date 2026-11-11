@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include "types.h"
 #include "cr_options.h"
@@ -133,10 +134,58 @@ static bool in_subtree(struct pstree_item *root, unsigned int id)
 	return false;
 }
 
+/*
+ * Each process keeps the mark state of every region (dontfork, gone) and calls madvise() only for a change: a forking
+ * task used to madvise all regions twice per fork (about 140 calls walking thousands of template VMAs), and that was
+ * a large part of the ~5 ms each fork of a desktop restore took.
+ */
 static void tmpl_mark(struct tmpl_task *t, bool fork)
 {
-	if (t->len && madvise((void *)t->base, t->len, fork ? MADV_DOFORK : MADV_DONTFORK) && errno != ENOMEM)
-		pr_perror("madvise %s on the template of %u", fork ? "DOFORK" : "DONTFORK", t->id);
+	if (!t->len || t->gone || t->dontfork == !fork)
+		return;
+	if (madvise((void *)t->base, t->len, fork ? MADV_DOFORK : MADV_DONTFORK)) {
+		if (errno == ENOMEM)
+			t->gone = true;
+		else
+			pr_perror("madvise %s on the template of %u", fork ? "DOFORK" : "DONTFORK", t->id);
+		return;
+	}
+	t->dontfork = !fork;
+}
+
+/*
+ * In a task forked from a parent that marked the regions: what was MADV_DONTFORK there was not copied here.
+ */
+void tmpl_task_start(struct pstree_item *self)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++)
+		if (tmpl_tasks[i].dontfork)
+			tmpl_tasks[i].gone = true;
+	tmpl_after_fork(self);
+}
+
+/*
+ * In the parent, right after it forked @child: the child's subtree holds its regions now, and the parent never maps
+ * them again, so it unmaps them.  Every later fork of this parent then copies (and skips) fewer VMAs.
+ */
+void tmpl_forked(struct pstree_item *child)
+{
+	unsigned int i;
+
+	for (i = 0; i < tmpl_nr_tasks; i++) {
+		struct tmpl_task *t = &tmpl_tasks[i];
+
+		if (!t->len || t->gone || !in_subtree(child, t->id))
+			continue;
+		if (current && (unsigned int)vpid(current) == t->id)
+			continue;
+		if (munmap((void *)t->base, t->len))
+			pr_perror("munmap the template of %u after forking %d", t->id, vpid(child));
+		else
+			t->gone = true;
+	}
 }
 
 void tmpl_before_fork(struct pstree_item *child)
@@ -164,6 +213,133 @@ static VmaEntry *find_vma(MmEntry *mm, size_t *cur, unsigned long va)
 	return mm->vmas[*cur];
 }
 
+/*
+ * Parallel fill.  The pages of one task are copied from its pages image into the template with plain pread()s spread
+ * over a few threads: a desktop checkpoint holds about 1 GB in tens of thousands of short runs, and one thread
+ * reading them took 0.3-0.4 s of every fork's critical path.  The plan (destination, file offset, length) is made by
+ * the ordinary page reader on this thread; the threads only call pread(), so no CRIU state is shared with them.
+ * Entries the plan can not express (pages in a parent image, compressed blocks, a streamed or remote image, auto
+ * dedup) are read by the page reader as before.  CRIU_TMPL_FILL_THREADS=1 turns it off.
+ */
+struct tmpl_job {
+	void *dst;
+	size_t len;
+	off_t off;
+	int fd;
+};
+
+struct tmpl_jobs {
+	struct tmpl_job *v;
+	size_t nr, cap, next;
+	size_t bytes;
+	pthread_mutex_t lock;
+	int err;
+};
+
+static int tmpl_fill_threads(void)
+{
+	char *e = getenv("CRIU_TMPL_FILL_THREADS");
+	int n = e ? atoi(e) : 8;
+
+	if (n < 1)
+		n = 1;
+	if (n > 64)
+		n = 64;
+	return n;
+}
+
+static int tmpl_job_add(struct tmpl_jobs *j, void *dst, size_t len, off_t off, int fd)
+{
+	if (j->nr && j->v[j->nr - 1].fd == fd && (char *)j->v[j->nr - 1].dst + j->v[j->nr - 1].len == dst &&
+	    j->v[j->nr - 1].off + (off_t)j->v[j->nr - 1].len == off) {
+		j->v[j->nr - 1].len += len;
+		j->bytes += len;
+		return 0;
+	}
+	if (j->nr == j->cap) {
+		size_t cap = j->cap ? j->cap * 2 : 256;
+		struct tmpl_job *v = xrealloc(j->v, cap * sizeof(*v));
+
+		if (!v)
+			return -1;
+		j->v = v;
+		j->cap = cap;
+	}
+	j->v[j->nr++] = (struct tmpl_job){ .dst = dst, .len = len, .off = off, .fd = fd };
+	j->bytes += len;
+	return 0;
+}
+
+static int tmpl_job_run(struct tmpl_job *jb)
+{
+	size_t done = 0;
+
+	while (done < jb->len) {
+		ssize_t r = pread(jb->fd, (char *)jb->dst + done, jb->len - done, jb->off + done);
+
+		if (r < 1)
+			return r < 0 ? -errno : -EIO;
+		done += r;
+	}
+	return 0;
+}
+
+static void *tmpl_fill_worker(void *arg)
+{
+	struct tmpl_jobs *j = arg;
+
+	while (1) {
+		size_t i;
+		int r;
+
+		pthread_mutex_lock(&j->lock);
+		i = j->next++;
+		pthread_mutex_unlock(&j->lock);
+		if (i >= j->nr)
+			break;
+		r = tmpl_job_run(&j->v[i]);
+		if (r) {
+			pthread_mutex_lock(&j->lock);
+			if (!j->err)
+				j->err = r;
+			pthread_mutex_unlock(&j->lock);
+		}
+	}
+	return NULL;
+}
+
+/* Run every job; 0 or -errno of the first failure. */
+static int tmpl_jobs_run(struct tmpl_jobs *j, int nthreads)
+{
+	pthread_t th[64];
+	int i, started = 0;
+
+	if (!j->nr)
+		return 0;
+	if (nthreads > 1 && j->bytes >= (8UL << 20)) {
+		if ((size_t)nthreads > j->nr)
+			nthreads = j->nr;
+		pthread_mutex_init(&j->lock, NULL);
+		for (i = 0; i < nthreads - 1; i++) {
+			if (pthread_create(&th[i], NULL, tmpl_fill_worker, j))
+				break;
+			started++;
+		}
+		tmpl_fill_worker(j);
+		for (i = 0; i < started; i++)
+			pthread_join(th[i], NULL);
+		pthread_mutex_destroy(&j->lock);
+		return j->err;
+	}
+	for (j->next = 0; j->next < j->nr; j->next++) {
+		int r = tmpl_job_run(&j->v[j->next]);
+
+		if (r)
+			return r;
+	}
+	return 0;
+}
+
 /* Build one task's template: the eligible VMAs, contiguous and in VMA order, filled from the pages image. */
 static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int *nvmas)
 {
@@ -176,6 +352,9 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 	unsigned int k, nslots = 0;
 	void *base;
 	int ret;
+	struct tmpl_jobs jobs;
+	int nthreads = tmpl_fill_threads();
+	bool plan;
 
 	img = open_image(CR_FD_MM, O_RSTR, id);
 	if (!img)
@@ -282,6 +461,8 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 	}
 
 	cur = 0;
+	memset(&jobs, 0, sizeof(jobs));
+	plan = nthreads > 1 && !pr.streamed && !opts.auto_dedup;
 	while ((ret = pr.advance(&pr)) > 0) {
 		unsigned long va = (unsigned long)decode_pointer(pr.pe->vaddr);
 		unsigned long nr = pr.pe->nr_pages, j = 0;
@@ -305,7 +486,14 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 			if (addr_of[cur]) {
 				void *dst = (void *)(addr_of[cur] + (va - e->start));
 
-				if (pr.read_pages(&pr, va, n, dst, 0) < 0) {
+				if (plan && pagemap_present(pr.pe) && !pr.pe->blocks && !pagemap_in_parent(pr.pe) &&
+				    img_raw_fd(pr.pi) >= 0) {
+					if (tmpl_job_add(&jobs, dst, n * PAGE_SIZE, pr.pi_off, img_raw_fd(pr.pi))) {
+						ret = -1;
+						break;
+					}
+					pr.skip_pages(&pr, n * PAGE_SIZE);
+				} else if (pr.read_pages(&pr, va, n, dst, 0) < 0) {
 					ret = -1;
 					break;
 				}
@@ -321,6 +509,16 @@ static int tmpl_build_task(unsigned int id, unsigned long *filled, unsigned int 
 	}
 	if (pr.sync(&pr))
 		ret = -1;
+	if (ret >= 0 && jobs.nr) {
+		int r = tmpl_jobs_run(&jobs, nthreads);
+
+		if (r) {
+			errno = -r;
+			pr_perror("task %u: can't fill the template from the pages image", id);
+			ret = -1;
+		}
+	}
+	xfree(jobs.v);
 	pr.close(&pr);
 	if (ret < 0)
 		goto err;
