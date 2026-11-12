@@ -1,7 +1,69 @@
-[![CI](https://github.com/checkpoint-restore/criu/actions/workflows/ci.yml/badge.svg)](
-    https://github.com/checkpoint-restore/criu/actions/workflows/ci.yml)
-[![CircleCI](https://circleci.com/gh/checkpoint-restore/criu.svg?style=svg)](
-    https://circleci.com/gh/checkpoint-restore/criu)
+# drums-criu
+
+This is the [Drums](https://github.com/Drums-Labs/drums) fork of
+[CRIU](https://github.com/checkpoint-restore/criu), the Linux
+checkpoint/restore tool. Drums uses it to snapshot and restore the desktop
+environments its agents run in. The fork is not a general-purpose CRIU
+release: it follows upstream `master` and carries a small set of patches
+that Drums needs. Upstream CRIU lives at
+<https://github.com/checkpoint-restore/criu> and <https://criu.org>; please
+report general CRIU problems there, and Drums-specific problems here.
+
+**Base commit:** upstream `master` at
+[`2b7ac603c`](https://github.com/checkpoint-restore/criu/commit/2b7ac603cda31d015d91c856c34c557cb2300e7d)
+(`criu: Version 4.3`, tag `v4.3`). The Drums branch is `drums-main`.
+
+**Licence:** unchanged. GPL-2.0 for the tool, LGPL-2.1 for `lib/`, Expat
+(MIT) for `images/`. See [COPYING](COPYING) and the Licence section below.
+
+## What Drums changed
+
+Every change is a commit on top of `v4.3`; `git log v4.3..drums-main` lists
+them. In short:
+
+- **`--userns-remap [u:|g:]FROM:TO:COUNT`** (restore): a tree whose root task
+  sits in its own user namespace is restored with a different range of host
+  uids/gids, so one checkpoint can be restored into many isolated slots.
+  Also exposed over RPC (`userns_remap` in `images/rpc.proto`).
+  See `Documentation/criu.txt` and `test/others/userns-remap`.
+- **Memory template server** (`criu restore --template-server SOCK`,
+  `criu/pageshare.c`): one process reads a checkpoint once, lays out every
+  task's private anonymous memory, and forks a child per restore request;
+  each restored tree starts with its pages shared copy-on-write with the
+  template instead of reading a private copy. See `criu/include/pageshare.h`,
+  `test/others/pageshare-userns` and `test/others/pageshare-oom`.
+- **Incremental dumps and restores from them**: `--prev-images-uptime` and
+  `--parent-template-only`, so a tree that was itself restored from a base
+  image can be dumped incrementally against that base, and a template server
+  can serve an incremental image by walking its parent chain.
+- **`--nested-pidns`** and user-namespace fixes: restoring trees where the
+  root task is in its own pid and user namespace (groups of nested tasks,
+  pid namespace daemons, creds helpers, SIGCHLD during dump).
+- **Memory protection keys**: `pkey_mprotect`/`pkey_alloc`/`pkey_free` on
+  x86, VMA protection keys dumped and restored (`images/vma.proto`,
+  `images/mm.proto`, `zdtm/pkey01`).
+- **`--restart-interrupted-syscalls`** and a few fidelity fixes: POSIX locks
+  set after VMA fd close, RLIMIT_FSIZE 0/0 tasks, a dump that unlocks only
+  the network lock it took, fsnotify watches on overlay mounts resolved by
+  file handle without a full walk.
+- **Tests**: new zdtm cases (`userns_remap01`, `userns_chrome01`,
+  `userns_mntns01`, `pkey01`, ...) and `test/others/` scripts for the above.
+
+Changes that are useful outside Drums are meant to go upstream; nothing here
+should be read as an upstream-endorsed feature until it lands there.
+
+## Building and testing
+
+Build and test as for upstream CRIU (`make`, `make -C test/zdtm`,
+`test/zdtm.py run -a`). CI for this fork runs `.github/workflows/ci.yml` and
+`.github/workflows/lint.yml` on push and pull request. The upstream scheduled
+workflows (cross-compile daily, linux-next weekly, CodeQL weekly, stale bot)
+have been removed because they assumed upstream branches and infrastructure
+that do not exist in this repository.
+
+---
+
+The rest of this file is the upstream CRIU README, kept as is.
 
 <p align="center"><img src="Documentation/logo.svg" width="256px"/></p>
 
