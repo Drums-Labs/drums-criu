@@ -73,6 +73,11 @@ int ext_mount_add(char *key, char *val)
 	return 0;
 }
 
+int add_userns_remap(const char *arg)
+{
+	return 0;
+}
+
 int check_namespace_opts(void)
 {
 	return 0;
