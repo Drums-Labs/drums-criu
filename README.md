@@ -18,12 +18,12 @@
   <a href="COPYING"><img alt="Licence GPL-2.0" src="https://img.shields.io/badge/licence-GPL--2.0-blue"></a>
   <a href="https://github.com/Drums-Labs/drums-criu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Drums-Labs/drums-criu/actions/workflows/ci.yml/badge.svg?branch=drums-main"></a>
   <a href="https://github.com/checkpoint-restore/criu/releases/tag/v4.3"><img alt="Upstream base CRIU v4.3" src="https://img.shields.io/badge/upstream-CRIU%20v4.3-lightgrey"></a>
-  <a href="https://console.drums.run/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-console.drums.run-black"></a>
+  <a href="https://docs.drums.run"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.drums.run-black"></a>
 </p>
 
 <p align="center">
   <a href="https://drums.run">Website</a> ·
-  <a href="https://console.drums.run/docs">Docs</a> ·
+  <a href="https://docs.drums.run">Docs</a> ·
   <a href="https://bench.drums.run">Benchmarks</a> ·
   <a href="https://console.drums.run">Console</a> ·
   <a href="https://github.com/checkpoint-restore/criu">Upstream CRIU</a>
