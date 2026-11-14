@@ -715,7 +715,7 @@ static int parasite_send_log_fd(struct parasite_ctl *ctl)
 	}
 	/* Best effort: the default size is enough for what the parasite logs per command. */
 	if (fcntl(p[1], F_SETPIPE_SZ, PARASITE_LOG_PIPE_SIZE) < 0)
-		pr_debug("Can't grow the parasite log pipe: %m\n");
+		pr_debug("Can't grow the parasite log pipe: %s\n", strerror(errno));
 
 	ret = compel_util_send_fd(ctl, p[1]);
 	close(p[1]);
