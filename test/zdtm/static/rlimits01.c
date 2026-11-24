@@ -9,7 +9,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Check that a task with several threads and RLIMIT_FSIZE 0 is restored without a SIGXFSZ";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 #define NR_THREADS 3
 

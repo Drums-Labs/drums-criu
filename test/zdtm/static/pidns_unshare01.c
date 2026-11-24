@@ -17,7 +17,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Check that tasks keep their pid namespace for children (pid_for_children)";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 /*
  * T is the test task. Without NO_CHILDREN (pidns_unshare01), tasks fork

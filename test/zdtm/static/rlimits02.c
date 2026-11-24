@@ -10,7 +10,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Check that dumping a task with RLIMIT_FSIZE 0/0 leaves no SIGXFSZ and keeps the limit";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 /*
  * rtkit-daemon sets RLIMIT_FSIZE to 0 for both the soft and the hard limit

@@ -11,7 +11,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Memory protection keys: the keys an mm has allocated, the key of each VMA and PKRU survive C/R";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 /*
  * Chrome keeps memory under a protection key (PartitionAlloc's thread

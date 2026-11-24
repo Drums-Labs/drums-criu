@@ -13,7 +13,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Check that restore --userns-remap moves the host ids of the root user namespace and keeps the creds inside it";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 /*
  * The uns flavor maps uids "0 20000 20000" and "100000 200000 50000" and gids
