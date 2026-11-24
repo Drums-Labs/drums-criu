@@ -14,7 +14,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Many tasks each hold their own open and mapping of two renamed-over files";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 /*
  * The shape of a GNOME session after dconf-service rewrites its database:

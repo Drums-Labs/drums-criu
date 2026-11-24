@@ -14,7 +14,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Check that tasks in nested pid namespaces keep their pids, pgids and sids at every level";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 #ifndef NEST_DEPTH
 #define NEST_DEPTH 2

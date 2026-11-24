@@ -43,7 +43,7 @@
 #include "zdtmtst.h"
 
 const char *test_doc = "Check that nested user namespaces and the pid and net namespaces they own are restored";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 #ifndef VARIANT
 #define VARIANT 1

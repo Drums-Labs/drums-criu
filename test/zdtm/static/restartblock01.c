@@ -12,7 +12,7 @@
 
 const char *test_doc = "Check that poll() and a futex wait with a timeout are not interrupted by C/R "
 		       "(--restart-interrupted-syscalls)";
-const char *test_author = "Sahil Jagtap <sahil.jagtap45@gmail.com>";
+const char *test_author = "Sahil Jagtap (Drums Labs)";
 
 /*
  * Both system calls return -ERESTART_RESTARTBLOCK to the kernel when dump
