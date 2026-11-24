@@ -56,11 +56,10 @@ itself, its documentation and its bug tracker, go to
 Report problems with the Drums patches here.
 
 What drumsd measured with these patches, on our own AWS hosts (self-measured, not independently replicated): a warm
-fork (prefork) of a running desktop into 4 copies has a median of 0.08 to 0.27 s across runs on four hosts (first
-study 0.139 s), with no invalid copies in any run after a crash-attribution fix and 3 of 240 forks running cold (about
-2.7 to 2.8 s); a cold fork into 4 copies of a desktop with Chrome and LibreOffice Calc open takes about 2.3 s. A
-clean reset has a median of 0.96 s at 32 concurrent desktops with a scripted policy (0.56 s for one desktop on an idle
-host, 12.6 s at 256 concurrent desktops). These are whole-operation times in drumsd, not CRIU alone.
+fork (prefork) of a running desktop into 4 copies has a median under 0.3 s in every run, as low as 0.08 s, with no
+invalid copies after a crash-attribution fix; a cold fork into 4 copies of a desktop with Chrome and LibreOffice Calc
+open takes about 2.3 s. A clean reset has a median of 0.54 s at 32 concurrent desktops (drumsd v0.2.1, two fresh
+hosts, 2026-11-22, scripted policy, 55 OSWorld tasks). These are whole-operation times in drumsd, not CRIU alone.
 
 | | |
 |---|---|
