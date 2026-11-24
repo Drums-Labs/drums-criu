@@ -11,7 +11,7 @@
 
 <p align="center">
   The <a href="https://drums.run">Drums</a> fork of <a href="https://github.com/checkpoint-restore/criu">CRIU</a>: a memory template server and
-  restore-fidelity patches that let drumsd fork and reset Linux desktops in milliseconds.
+  restore-fidelity patches that let drumsd fork and reset Linux desktops from one checkpoint without reading the images again.
 </p>
 
 <p align="center">
@@ -55,11 +55,17 @@ itself, its documentation and its bug tracker, go to
 [checkpoint-restore/criu](https://github.com/checkpoint-restore/criu).
 Report problems with the Drums patches here.
 
+What drumsd measured with these patches, on our own AWS hosts (self-measured, not independently replicated): a warm
+fork (prefork) of a running desktop into 4 copies has a median under 0.3 s in every run, as low as 0.08 s, with no
+invalid copies after a crash-attribution fix; a cold fork into 4 copies of a desktop with Chrome and LibreOffice Calc
+open takes about 2.3 s. A clean reset has a median of 0.54 s at 32 concurrent desktops (drumsd v0.2.1, two fresh
+hosts, 2026-11-22, scripted policy, 55 OSWorld tasks). These are whole-operation times in drumsd, not CRIU alone.
+
 | | |
 |---|---|
 | Upstream base | `master` at [`2b7ac603c`](https://github.com/checkpoint-restore/criu/commit/2b7ac603cda31d015d91c856c34c557cb2300e7d), `criu: Version 4.3`, tag `v4.3` |
 | Fork branch | `drums-main` (the default branch); `git log v4.3..drums-main` is the whole difference |
-| Drums patches | 128 commits, listed below |
+| Drums patches | 130 commits as of `a7055307a`, listed below (`git log --no-merges v4.3..drums-main` is always current) |
 | Licence | unchanged: GPL-2.0 ([COPYING](COPYING)), LGPL-2.1 for `lib/`, Expat (MIT) for `images/` |
 
 ## The Drums patches
@@ -74,8 +80,8 @@ Every change is a commit on top of `v4.3`. In groups, with why each exists:
 | Chrome sandbox fidelity | 11 | Groups as seen from the top user namespace, a gid the parent maps, the LSM label through `thread-self`, the dumpable flag across `call_in_child_process()`, an AppArmor profile in the test. Test: `zdtm/static/userns_chrome01`. | Each commit removes one cause of a restored Chrome renderer crashing or exiting after the restore. |
 | `--userns-remap [u:\|g:]FROM:TO:COUNT` | 5 | On restore, the root user namespace gets a different range of host uids and gids. Also an RPC field (`userns_remap` in `images/rpc.proto`). | Every tree restored from one checkpoint would otherwise run in the host id range of the tree that was dumped; drumsd gives each restored copy its own range. |
 | Lock fidelity | 1 | POSIX locks are set after the VMA file descriptors are closed. | POSIX locks restored before the VMA descriptors were closed did not match the dumped state. |
-| Overlay index for fsnotify | 8 | One upper-layer index per overlay mount per dump, a watch resolved from its file handle before any walk, an optional persistent index cache (`CRIU_OVL_INDEX_CACHE`) for a read-only lower layer. | A GNOME desktop on an overlay root has 316 inotify marks whose handle cannot be opened; one walk per mark was 130 s of a 130 s dump, with the tasks frozen. |
-| RLIMIT_FSIZE and ghost files | 5 | `RLIMIT_FSIZE` is set after the restorer's last log write; no `SIGXFSZ` is left behind on dump; a shared `reg_file_info` path is restored before `remap_open_lock` is released. | rtkit-daemon sets RLIMIT_FSIZE to 0 and took a SIGXFSZ from the restorer's own log writes (3.6 % of concurrent restores of a GNOME session failed); many tasks holding the same renamed-over dconf files raced on a shared path. |
+| Overlay index for fsnotify | 8 | One upper-layer index per overlay mount per dump, a watch resolved from its file handle before any walk, an optional persistent index cache (`CRIU_OVL_INDEX_CACHE`) for a read-only lower layer. | A GNOME desktop on an overlay root has 316 inotify marks whose handle cannot be opened; one walk per mark was 130 s of a 130 s dump, with the tasks frozen (one Ubuntu 24.04 host). |
+| RLIMIT_FSIZE and ghost files | 5 | `RLIMIT_FSIZE` is set after the restorer's last log write; no `SIGXFSZ` is left behind on dump; a shared `reg_file_info` path is restored before `remap_open_lock` is released. | rtkit-daemon sets RLIMIT_FSIZE to 0 and took a SIGXFSZ from the restorer's own log writes (3.6 % of concurrent restores of a GNOME session failed on one Ubuntu 24.04 host); many tasks holding the same renamed-over dconf files raced on a shared path. |
 | `--restart-interrupted-syscalls` | 2 | `poll()`, `nanosleep()` and futex waits with a timeout that the dump interrupts start again instead of failing with `EINTR`. | VS Code's file watcher treats EINTR from poll() as an error and was replaced after every dump. x86 only. |
 | Restore and dump robustness | 10 | A restorer `BUG()` before the creds stage fails the restore instead of hanging; the pid namespace daemon stops before a killed init is waited for; `SIGCHLD` is blocked around the creds helper children; the parasite logs through a pipe; a dump unlocks only the network lock it took. Two new fault-injection points. | Each came from a hang or a leaked lock seen while running many concurrent restores on one host. |
 | Memory protection keys | 6 | `pkey_mprotect`, `pkey_alloc`, `pkey_free` in compel on x86; a VMA's protection key and an mm's allocated keys are dumped and restored. | Chrome keeps memory under protection key 1 (PartitionAlloc thread isolation); a restore that dropped the key made Chrome crash with SIGILL. |
@@ -213,7 +219,8 @@ The complete list, oldest first, as of this README (`git log --oneline --no-merg
 - `b29bd6dc2` zdtm: userns_nested01: include limits.h for PATH_MAX
 - `e79e45147` unittest: add a stub for add_userns_remap()
 - `1a6491e4d` ci: a fork CI that can pass here; upstream's full matrix on demand
-- this commit: README, SECURITY.md, logo
+- `9a72991ab` README, SECURITY.md, logo
+- `a7055307a` docs links: console.drums.run/docs is now docs.drums.run
 
 </details>
 

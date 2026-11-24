@@ -1,3 +1,9 @@
+> **This is the Drums fork of CRIU** ([README](README.md)). Problems with the Drums patches (anything on
+> `drums-main` after `v4.3`) go to this repository's [issues](https://github.com/Drums-Labs/drums-criu/issues), and
+> security reports to [SECURITY.md](SECURITY.md). Everything about CRIU itself goes upstream, to
+> [checkpoint-restore/criu](https://github.com/checkpoint-restore/criu) and the
+> [CRIU mailing list](https://lore.kernel.org/criu). The rest of this file is upstream's guide, kept as it is.
+
 ## How to contribute to CRIU
 
 CRIU project is (almost) the never-ending story, because we have to always keep up with the
